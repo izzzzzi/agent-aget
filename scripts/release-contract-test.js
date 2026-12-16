@@ -7,7 +7,7 @@ const pkg = require('../package.json');
 const { target } = require('./platform');
 
 const root = path.join(__dirname, '..');
-const goreleaserVersion = 'v2.16.0';
+const goreleaserVersion = 'v2.20.4';
 
 function expectedArchives(version) {
   return [
@@ -39,7 +39,7 @@ function verifyPackageFiles() {
   const parsed = JSON.parse(files);
   const names = parsed[0].files.map((file) => file.path);
 
-  for (const required of ['bin/aget.js', 'scripts/install.js', 'scripts/platform.js', 'browser-manifest.json', 'AGENT_INSTRUCTIONS.md']) {
+  for (const required of ['bin/aget.js', 'scripts/install.js', 'scripts/platform.js', 'browser-manifest.json', 'AGENT_INSTRUCTIONS.md', 'skills/aget/SKILL.md', 'skills/aget/references/actions.md']) {
     if (!names.includes(required)) {
       throw new Error(`missing npm package file: ${required}`);
     }

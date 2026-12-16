@@ -1,6 +1,6 @@
 // Package policy implements an allow/deny/confirm action policy for aget. It
-// is loaded from a JSON file path supplied via AGET_POLICY env or CLI flag.
-// When no policy file exists all actions are permitted (backward compatible).
+// is loaded from a JSON file path supplied via AGET_POLICY.
+// An unset path permits all actions. An explicit path must be readable.
 // With a policy loaded, every action is checked against the rules before
 // execution: first match wins, default is deny.
 package policy
@@ -63,16 +63,12 @@ func (r Result) String() string {
 	}
 }
 
-// Load reads a policy from the given JSON file path. If the path is empty or
-// the file does not exist, it returns a nil (allow-all) policy without error.
+// Load requires a readable policy whenever the caller specifies a path.
 func Load(path string) (*Policy, error) {
 	if path == "" {
 		return &Policy{}, nil
 	}
 	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return &Policy{}, nil
-	}
 	if err != nil {
 		return nil, fmt.Errorf("policy load: %w", err)
 	}

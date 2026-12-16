@@ -58,7 +58,7 @@ aget page dialog-dismiss -s SID
 
 ## Action policy and confirm
 
-An optional action policy (`AGET_POLICY`, a JSON file path) can deny actions or require confirmation. Denied actions return `action_denied`; actions needing confirmation return `action_requires_confirmation`.
+An optional action policy (`AGET_POLICY`, a JSON file path) can deny actions or require confirmation. If set, the file must exist and be readable. A missing configured file stops the operation. Denied actions return `action_denied`; actions needing confirmation return `action_requires_confirmation`.
 
 ```bash
 aget page click -s SID --ref @e1 --confirm

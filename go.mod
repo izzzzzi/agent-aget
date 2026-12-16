@@ -2,7 +2,7 @@ module github.com/izzzzzi/agent-aget
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/chromedp/cdproto v0.0.0-20241003230502-a4a8f7c660df
@@ -10,7 +10,7 @@ require (
 	github.com/mailru/easyjson v0.9.2
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 )
 

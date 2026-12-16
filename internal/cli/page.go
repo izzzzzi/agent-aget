@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -425,7 +424,7 @@ func pageServiceForRecord(ctx context.Context, record sessionstore.Record, withR
 	p, err := loadPolicy()
 	if err != nil {
 		_ = driver.Close(context.Background())
-		return nil, fmt.Errorf("policy load: %w", err)
+		return nil, err
 	}
 	if p != nil {
 		svc = svc.WithPolicy(p)

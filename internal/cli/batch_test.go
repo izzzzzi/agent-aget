@@ -313,6 +313,28 @@ func runBatchForTest(t *testing.T, input string, args ...string) (map[string]any
 	return got, err
 }
 
+func TestBatchMissingPolicyStopsBeforeClickAndRecovers(t *testing.T) {
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	saveTestSession(t, "abc12345", "http://127.0.0.1:9222")
+	path := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("AGET_POLICY", path)
+	driver := &recordingDriver{}
+	restore := replaceChromeDPDriverForTest(t, driver)
+	defer restore()
+
+	const steps = `[{"cmd":"click","selector":"#go"}]`
+	got, err := runBatchForTest(t, steps, "--confirm")
+	if err == nil || driver.clicked != "" || !strings.Contains(got["error"].(map[string]any)["message"].(string), "policy load") {
+		t.Fatalf("missing policy: %#v, clicked %q", got, driver.clicked)
+	}
+	if err := os.WriteFile(path, []byte(`{"rules":[{"action":"click","allow":true}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runBatchForTest(t, steps); err != nil || driver.clicked != "#go" {
+		t.Fatalf("restored policy: %v, clicked %q", err, driver.clicked)
+	}
+}
+
 func TestBatchDeniedActionReturnsActionDeniedCode(t *testing.T) {
 	t.Setenv("AGET_STATE_DIR", t.TempDir())
 	saveTestSession(t, "abc12345", "http://127.0.0.1:9222")

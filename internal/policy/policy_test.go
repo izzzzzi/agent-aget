@@ -16,13 +16,9 @@ func TestNoPolicyAllowsAll(t *testing.T) {
 	}
 }
 
-func TestNonexistentPolicyAllowsAll(t *testing.T) {
-	p, err := Load("/nonexistent/policy.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.Check("js", "https://example.com") != Allow {
-		t.Fatal("missing policy file should allow all")
+func TestMissingExplicitPolicyFails(t *testing.T) {
+	if _, err := Load(filepath.Join(t.TempDir(), "missing.json")); err == nil {
+		t.Fatal("missing configured policy must stop the command")
 	}
 }
 
