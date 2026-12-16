@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -22,6 +23,13 @@ type LaunchOptions struct {
 	PlatformName string
 	WindowWidth  int
 	WindowHeight int
+	Proxy        string
+	Timezone     string
+	Locale       string
+	WebRTCIp     string
+	// StderrPath optionally captures browser stdout/stderr into a log file so
+	// launch failures (for example license-seat denials) stay diagnosable.
+	StderrPath string
 }
 
 type Process struct {
@@ -52,6 +60,18 @@ func Launch(options LaunchOptions) (*Process, error) {
 
 	cmd := exec.Command(options.BinaryPath, buildArgs(options)...)
 	configureCommand(cmd)
+	if options.StderrPath != "" {
+		if err := os.MkdirAll(filepath.Dir(options.StderrPath), 0o700); err != nil {
+			return nil, err
+		}
+		logFile, err := os.OpenFile(options.StderrPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		defer logFile.Close()
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -67,9 +87,7 @@ func (p *Process) Stop() error {
 	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
-	killErr := stopCommand(p.cmd)
-	_ = p.cmd.Wait()
-	return killErr
+	return stopCommand(p.cmd)
 }
 
 func StopPID(pid int) error {
@@ -86,13 +104,39 @@ func buildArgs(options LaunchOptions) []string {
 		"--user-data-dir=" + options.UserDataDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--disable-blink-features=AutomationControlled",
+	}
+	if options.Proxy != "" {
+		args = append(args, "--proxy-server="+options.Proxy)
 	}
 	if strings.EqualFold(options.BrowserName, "cloakbrowser") {
 		args = append(args,
-			"--no-sandbox",
 			"--fingerprint="+cloakFingerprint(options.Fingerprint),
 			"--fingerprint-platform="+cloakPlatformName(options.PlatformName),
+			// Upstream stealth defaults always include --no-sandbox; match the
+			// tested configuration on every OS.
+			"--no-sandbox",
 		)
+		// Headed mode (all platforms) and Windows (all modes) need the GPU
+		// blocklist bypass or WebGL is served by a software rasterizer that
+		// detectors flag (upstream issue #56).
+		if !options.Headless || runtime.GOOS == "windows" {
+			args = append(args, "--ignore-gpu-blocklist")
+		}
+		// Real Chrome overwhelmingly runs maximized; skip when the caller
+		// chose explicit window geometry (mirrors upstream args.ts).
+		if options.WindowWidth <= 0 || options.WindowHeight <= 0 {
+			args = append(args, "--start-maximized")
+		}
+		if options.Timezone != "" {
+			args = append(args, "--fingerprint-timezone="+options.Timezone)
+		}
+		if options.Locale != "" {
+			args = append(args, "--fingerprint-locale="+options.Locale, "--lang="+options.Locale)
+		}
+		if options.WebRTCIp != "" {
+			args = append(args, "--fingerprint-webrtc-ip="+options.WebRTCIp)
+		}
 	}
 	if options.Headless {
 		args = append(args, "--headless=new")
@@ -104,6 +148,10 @@ func buildArgs(options LaunchOptions) []string {
 		args = append(args, options.URL)
 	}
 	return args
+}
+
+func NewFingerprintSeed() string {
+	return cloakFingerprint("")
 }
 
 func cloakFingerprint(seed string) string {

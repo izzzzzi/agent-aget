@@ -29,6 +29,9 @@ type InstallResult struct {
 }
 
 func Install(ctx context.Context, manifest Manifest, platform string) (InstallResult, error) {
+	if key := LicenseKey(); key != "" {
+		return installPro(ctx, key, platform)
+	}
 	entry, err := manifest.PlatformEntry(platform)
 	if err != nil {
 		return InstallResult{}, err
@@ -61,6 +64,12 @@ func Install(ctx context.Context, manifest Manifest, platform string) (InstallRe
 	if err := verifySHA256(archivePath, entry.SHA256); err != nil {
 		return InstallResult{}, err
 	}
+	return installArchive(tmp, archivePath, archiveName, paths, manifest.BrowserName(), version, platform)
+}
+
+// installArchive extracts a verified archive and atomically swaps it into the
+// install dir, restoring the previous build on failure.
+func installArchive(tmp, archivePath, archiveName string, paths InstallPaths, browser, version, platform string) (InstallResult, error) {
 	extractDir := filepath.Join(tmp, "extract")
 	if err := extractArchive(archivePath, archiveName, extractDir); err != nil {
 		return InstallResult{}, fmt.Errorf("extract browser archive: %w", err)
@@ -109,7 +118,7 @@ func Install(ctx context.Context, manifest Manifest, platform string) (InstallRe
 			return InstallResult{}, err
 		}
 	}
-	return InstallResult{OK: true, Browser: manifest.BrowserName(), Version: version, Platform: platform, Path: paths.Executable, CacheDir: paths.CacheRoot}, nil
+	return InstallResult{OK: true, Browser: browser, Version: version, Platform: platform, Path: paths.Executable, CacheDir: paths.CacheRoot}, nil
 }
 
 func safeArchiveName(name string) (string, error) {
@@ -190,10 +199,12 @@ func validateDownloadURL(raw string) error {
 
 func allowedDownloadHost(host string) bool {
 	switch host {
-	case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "storage.googleapis.com":
+	case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "storage.googleapis.com", "cloakbrowser.dev", "www.cloakbrowser.dev":
 		return true
 	default:
-		return false
+		// cloakbrowser.dev/api/download redirects to a presigned Cloudflare R2
+		// object URL on <account>.r2.cloudflarestorage.com.
+		return strings.HasSuffix(host, ".r2.cloudflarestorage.com")
 	}
 }
 

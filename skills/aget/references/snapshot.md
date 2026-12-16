@@ -8,21 +8,13 @@ Snapshot returns interactive elements as refs that agents can use without parsin
 aget page snapshot -s SID
 ```
 
-Response elements include `ref` (`@e1`, `@i1`), `kind`, `text`, `selector`, `visible`, and `enabled`.
+Use the returned `ref` and `kind`. Check `text`, `name`, `type` or `href` to identify the target. False `visible` and `enabled` flags are omitted.
 
-## Probe-first checklist
+For forms, use `aget page snapshot -s SID --no-links`. This filters links from the response after the 200-candidate limit. `omitted_links` counts hidden links when present. Saved refs and the diff baseline remain complete for those candidates. Do not combine with diff flags.
 
-Before writing a multi-step workflow, probe the page:
+## Choose one probe
 
-```bash
-aget open URL -n NAME
-aget page snapshot -s SID
-aget page read -s SID --limit 80
-aget page find -s SID --role button
-aget page find -s SID --role textbox
-aget page is -s SID --ref @e1 visible
-aget page is -s SID --ref @i1 enabled
-```
+Use `read` for text, `snapshot` for discovery or `find` for a known label or role, including controls missing from the snapshot. Check uncertain state with `aget page is -s SID --ref @i1 enabled`.
 
 For modals or dynamic states, open the state, wait for it, then snapshot again:
 
@@ -36,7 +28,7 @@ Answer these before automating: what state is the page in, what triggers the nex
 
 ## Snapshot with diff
 
-After an action, show only what changed:
+After an action, add the delta to the full snapshot:
 
 ```bash
 aget page snapshot -s SID
@@ -44,7 +36,9 @@ aget page click -s SID --ref @e1
 aget page snapshot -s SID --diff
 ```
 
-Use diffs to save tokens and verify that the expected state changed.
+The response retains its full `elements` list and adds `diff` with `added`, `removed`, and `changed`; use that delta to verify state changes.
+
+For compact output use `aget page snapshot -s SID --diff-only`; it omits elements and next_commands but saves the full snapshot for ref actions. The first delta contains all current elements; changing target/frame starts another baseline. Empty deltas use empty arrays. `--max-output 1024` bounds the complete JSON line; 0 is unlimited, positive budgets below 256 are invalid. Oversized responses become valid JSON with output_truncated/original_bytes and a bounded preview.
 
 ## Ref types
 
@@ -53,8 +47,11 @@ Use diffs to save tokens and verify that the expected state changed.
 
 ## Ref lifecycle
 
+Refs are bound to the selected tab/frame. Use `--tab TARGET --frame FRAME` on snapshot and follow-up actions; `--frame main` uses the top document. A `ref_context_mismatch` requires a fresh snapshot in the intended context. See [Session](session.md).
+
 Refs are generated per snapshot. They are stable for immediate follow-up actions but do not survive navigation or heavy DOM rerenders. Run snapshot again after page changes to get fresh refs.
 
 ## Errors
 
-- `ref_not_found` — ref is stale or invalid; run `aget page snapshot -s SID` again.
+- `ref_stale` means that the document, DOM node or its recorded purpose changed, or the snapshot predates identity checks. Take a fresh snapshot and verify the intended action.
+- `ref_not_found` means the current snapshot has no matching ref. Each new snapshot reassigns numbers. Use one snapshot owner per SID.

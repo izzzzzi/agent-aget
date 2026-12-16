@@ -1,12 +1,7 @@
 package cdp
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-
-	"github.com/chromedp/chromedp"
 )
 
 // FindCriteria selects an element by semantic attributes rather than a raw CSS
@@ -39,48 +34,6 @@ var (
 type findResult struct {
 	Selector string `json:"selector"`
 	Matches  int    `json:"matches"`
-}
-
-// Find resolves a semantic locator to a unique CSS selector by reading the
-// page's accessibility-relevant attributes. It performs no mutation, only
-// read-only DOM queries, so it does not affect the browser's stealth profile.
-func (d *ChromeDPDriver) Find(ctx context.Context, criteria FindCriteria) (string, error) {
-	if criteria.IsEmpty() {
-		return "", errors.New("find criteria required")
-	}
-	spec, err := json.Marshal(map[string]any{
-		"role":        criteria.Role,
-		"name":        criteria.Name,
-		"text":        criteria.Text,
-		"placeholder": criteria.Placeholder,
-		"testid":      criteria.TestID,
-		"nth":         criteria.Nth,
-	})
-	if err != nil {
-		return "", err
-	}
-
-	var raw string
-	if err := d.runActionsWithTransientRetry(ctx,
-		chromedp.Evaluate(findScript(string(spec)), &raw),
-	); err != nil {
-		return "", err
-	}
-
-	var result findResult
-	if err := json.Unmarshal([]byte(raw), &result); err != nil {
-		return "", err
-	}
-	switch {
-	case result.Matches == 0:
-		return "", ErrNoMatch
-	case result.Selector == "":
-		// Matched but the chosen element has no resolvable unique selector.
-		return "", fmt.Errorf("%w: %d candidates but none uniquely addressable", ErrAmbiguousMatch, result.Matches)
-	case result.Matches > 1 && criteria.Nth == 0:
-		return "", fmt.Errorf("%w: %d candidates (use --nth to pick one)", ErrAmbiguousMatch, result.Matches)
-	}
-	return result.Selector, nil
 }
 
 // findScript builds the page-side resolver. It walks candidate elements,

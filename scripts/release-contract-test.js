@@ -39,10 +39,14 @@ function verifyPackageFiles() {
   const parsed = JSON.parse(files);
   const names = parsed[0].files.map((file) => file.path);
 
-  for (const required of ['browser-manifest.json', 'scripts/browser-install.js', 'AGENT_INSTRUCTIONS.md']) {
+  for (const required of ['bin/aget.js', 'scripts/install.js', 'scripts/platform.js', 'browser-manifest.json', 'AGENT_INSTRUCTIONS.md']) {
     if (!names.includes(required)) {
       throw new Error(`missing npm package file: ${required}`);
     }
+  }
+
+  if (names.includes('scripts/browser-install.js')) {
+    throw new Error('npm package must use the native browser installer');
   }
 
   const rootManifest = fs.readFileSync(path.join(root, 'browser-manifest.json'), 'utf8');

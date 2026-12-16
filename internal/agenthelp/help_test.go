@@ -142,6 +142,62 @@ func TestFindDiscoverable(t *testing.T) {
 	}
 }
 
+func TestPolicyConfirmAndWaitConditionsDiscoverable(t *testing.T) {
+	root := RootHelp().Commands
+	for _, key := range []string{"page_click_confirm", "page_wait_selector", "page_wait_url", "page_js_file"} {
+		if root[key] == "" {
+			t.Fatalf("root help missing %q: %#v", key, root)
+		}
+	}
+	page, ok := GroupHelp("page")
+	if !ok {
+		t.Fatal("page help missing")
+	}
+	for _, key := range []string{"click_confirm", "wait_selector", "wait_url", "js_file"} {
+		if page.Commands[key] == "" {
+			t.Fatalf("page help missing %q: %#v", key, page.Commands)
+		}
+	}
+	prompt := Prompt().Prompt
+	for _, want := range []string{"--confirm", "--selector", "--url", "network"} {
+		if !contains(prompt, want) {
+			t.Fatalf("Prompt() missing %q", want)
+		}
+	}
+}
+
+func TestDeviceEmulationDiscoverable(t *testing.T) {
+	open, ok := GroupHelp("open")
+	if !ok {
+		t.Fatal("open help missing")
+	}
+	workflow := strings.Join(open.Workflow, "\n")
+	if !strings.Contains(workflow, "desktop") {
+		t.Fatalf("open help workflow missing desktop device preset: %q", workflow)
+	}
+	if !contains(Prompt().Prompt, "desktop") {
+		t.Fatal("prompt does not mention desktop device preset")
+	}
+}
+
+func TestNavigateAndNetworkDiscoverable(t *testing.T) {
+	page, ok := GroupHelp("page")
+	if !ok {
+		t.Fatal("page help missing")
+	}
+	for _, key := range []string{"navigate", "reload"} {
+		if page.Commands[key] == "" {
+			t.Fatalf("page help missing %q: %#v", key, page.Commands)
+		}
+	}
+	prompt := Prompt().Prompt
+	for _, want := range []string{"aget page navigate", "aget page network start", "aget page network curl"} {
+		if !contains(prompt, want) {
+			t.Fatalf("Prompt() missing %q", want)
+		}
+	}
+}
+
 func TestCleanModeDiscoverable(t *testing.T) {
 	// The --clean flag must be visible to LLM agents through the JSON help
 	// surfaces they actually read (root help, page group help, and prompt).
@@ -283,4 +339,37 @@ func index(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestProfileHelpOffersSave(t *testing.T) {
+	profile, ok := GroupHelp("profile")
+	if !ok || profile.Commands["save"] != "aget profile save NAME -s SID" {
+		t.Fatal("profile help does not expose auth save command")
+	}
+}
+func TestPageHelpOffersNetworkLifecycle(t *testing.T) {
+	page, _ := GroupHelp("page")
+	for _, action := range []string{"start", "stop", "list", "get", "curl"} {
+		if page.Commands["network_"+action] == "" {
+			t.Fatalf("page help omits network %s", action)
+		}
+	}
+}
+
+func TestCapabilitiesDiscoverableInHelpAndPrompt(t *testing.T) {
+	for _, key := range []string{"tab_list", "tab_new", "tab_use", "tab_close", "frame_list", "frame_use", "frame_clear", "page_pdf", "page_download", "page_console_start", "page_console_stop", "page_console_list", "page_console_clear", "page_network_har", "page_snapshot_diff_only", "profile_encrypt", "bounded_output", "page_context", "batch_context"} {
+		if RootHelp().Commands[key] == "" {
+			t.Errorf("root help missing %s", key)
+		}
+	}
+	for _, group := range []string{"tab", "frame"} {
+		if p, ok := GroupHelp(group); !ok || len(p.Commands) == 0 {
+			t.Errorf("missing %s group help", group)
+		}
+	}
+	for _, want := range []string{"--diff-only", "--max-output", "256", "--tab", "--frame", "AGET_ENCRYPTION_KEY", "64", "exported", "working", "redact", "HAR", "console", "AGET_CDP_LEGACY", "tab use", "nested"} {
+		if !strings.Contains(Prompt().Prompt, want) {
+			t.Errorf("prompt omits %s", want)
+		}
+	}
 }

@@ -10,7 +10,9 @@ import (
 func configureCommand(cmd *exec.Cmd) {}
 
 func stopCommand(cmd *exec.Cmd) error {
-	return cmd.Process.Kill()
+	err := cmd.Process.Kill()
+	_ = cmd.Wait()
+	return err
 }
 
 func stopPID(pid int) error {
@@ -19,4 +21,8 @@ func stopPID(pid int) error {
 		return err
 	}
 	return process.Kill()
+}
+
+func StopBrowserPID(pid int, debugURL string) error {
+	return stopPID(pid)
 }

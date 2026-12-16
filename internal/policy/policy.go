@@ -19,7 +19,8 @@ var ErrDenied = errors.New("action denied by policy")
 // Rule defines a single policy rule.
 type Rule struct {
 	// Action is the action name to match: "click", "fill", "type", "js",
-	// "navigate", "eval", "screenshot", "snapshot", "read", or "*" for all.
+	// "navigate", "reload", "select", "check", "uncheck", "upload", "press",
+	// or "*" for all.
 	Action string `json:"action"`
 	// URLPattern is an optional substring match against the page URL.
 	// The rule only applies when the URL contains this substring.
@@ -87,6 +88,20 @@ func Load(path string) (*Policy, error) {
 // the nil allow-all default).
 func (p *Policy) IsLoaded() bool {
 	return p != nil && p.loaded
+}
+
+// HasURLPatterns reports whether any rule matches on the page URL, meaning
+// policy checks need the current (or target) URL to evaluate correctly.
+func (p *Policy) HasURLPatterns() bool {
+	if p == nil || !p.loaded {
+		return false
+	}
+	for _, rule := range p.Rules {
+		if rule.URLPattern != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Check evaluates the policy for the given action and page URL against every

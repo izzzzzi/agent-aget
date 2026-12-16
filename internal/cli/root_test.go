@@ -5,9 +5,45 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/izzzzzi/agent-aget/internal/agenthelp"
 )
+
+func TestProfileHelpNeverMutatesState(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGET_STATE_DIR", base)
+	if _, stderr, err := executeForTest("profile", "create", "research"); err != nil {
+		t.Fatalf("create: %v %s", err, stderr)
+	}
+	path := filepath.Join(base, "profiles", "profiles.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"create", "delete", "save", "show"} {
+		for _, args := range [][]string{{"profile", action, "research", "--help"}, {"profile", action, "--help", "research"}} {
+			stdout, stderr, err := executeForTest(args...)
+			if err != nil {
+				t.Fatalf("%v: %v %s", args, err, stderr)
+			}
+			var got map[string]any
+			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["kind"] != "agent_help" {
+				t.Fatalf("%v executed instead of showing help: %s", args, stdout)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("%v changed profile metadata", args)
+			}
+		}
+	}
+}
 
 var errWriteFailed = errors.New("write failed")
 
@@ -252,5 +288,131 @@ func assertErrorCodeJSON(t *testing.T, body string, want string) {
 	}
 	if got["code"] != want {
 		t.Fatalf("code = %v", got["code"])
+	}
+}
+
+func TestLeafHelpReportsActualFlagsAndDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		args                     []string
+		flag, kind, defaultValue string
+	}{
+		{[]string{"page", "click"}, "force", "bool", "false"},
+		{[]string{"page", "read"}, "limit", "int", "80"},
+		{[]string{"open"}, "device", "string", ""},
+		{[]string{"page", "network", "get"}, "full-body", "bool", "false"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			stdout, stderr, err := executeForTest(append(tc.args, "--help")...)
+			if err != nil {
+				t.Fatalf("help: %v %s", err, stderr)
+			}
+			var result struct {
+				Schema struct {
+					Path  string `json:"path"`
+					Use   string `json:"use"`
+					Flags []struct{ Name, Type, Default string }
+				} `json:"command_schema"`
+			}
+			if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Schema.Path != "aget "+strings.Join(tc.args, " ") || result.Schema.Use == "" {
+				t.Fatalf("missing leaf schema: %s", stdout)
+			}
+			found := false
+			for _, flag := range result.Schema.Flags {
+				if flag.Name == "json" {
+					t.Fatal("hidden flag exposed")
+				}
+				if flag.Name == tc.flag {
+					found = true
+					if flag.Type != tc.kind || flag.Default != tc.defaultValue {
+						t.Fatalf("flag %#v; expected type=%s default=%q", flag, tc.kind, tc.defaultValue)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("missing --%s in help", tc.flag)
+			}
+		})
+	}
+}
+
+func TestEveryHelpExampleIsAcceptedByCLI(t *testing.T) {
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	payloads := []agenthelp.HelpPayload{agenthelp.RootHelp()}
+	for _, group := range []string{"page", "open", "browser", "profile", "session", "batch", "doctor", "version", "prompt", "inspect"} {
+		if payload, ok := agenthelp.GroupHelp(group); ok {
+			payloads = append(payloads, payload)
+		}
+	}
+	for _, payload := range payloads {
+		for name, example := range payload.Commands {
+			t.Run(payload.CommandGroup+"/"+name, func(t *testing.T) {
+				words := strings.Fields(strings.SplitN(example, " #", 2)[0])
+				if len(words) == 0 || words[0] != "aget" {
+					t.Fatalf("invalid example %q", example)
+				}
+				args := words[1:]
+				for i, word := range args {
+					args[i] = strings.Trim(word, "[]")
+					if args[i] == "N" {
+						args[i] = "1"
+					}
+				}
+				_, stderr, err := executeForTest(append(args, "--help")...)
+				if err != nil {
+					t.Fatalf("help example %q rejected by CLI: %v %s", example, err, stderr)
+				}
+			})
+		}
+	}
+}
+
+func TestMaxOutputKeepsValidJSONWithinBudget(t *testing.T) {
+	stdout, stderr, err := executeForTest("--max-output", "256", "--help")
+	if err != nil {
+		t.Fatalf("help: %v %s", err, stderr)
+	}
+	if len([]byte(stdout)) > 256 {
+		t.Fatalf("output is %d bytes", len([]byte(stdout)))
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result["output_truncated"] != true || result["ok"] != true {
+		t.Fatalf("missing truncation envelope: %s", stdout)
+	}
+	for _, value := range []string{"-1", "1", "255"} {
+		_, stderr, err := executeForTest("--max-output", value, "--help")
+		if err == nil {
+			t.Fatalf("accepted invalid output budget %s", value)
+		}
+		assertInvalidArgsJSON(t, stderr)
+	}
+}
+
+func TestTargetedHelpAndRecovery(t *testing.T) {
+	for _, action := range []string{"get", "curl"} {
+		args := []string{"page", "network", action}
+		path := "aget " + strings.Join(args, " ")
+		out, stderr, err := executeForTest(append(args, "--help")...)
+		var help agenthelp.HelpPayload
+		if err != nil || json.Unmarshal([]byte(out), &help) != nil || len(help.Commands) == 0 {
+			t.Fatalf("help %s %v", stderr, err)
+		}
+		for _, example := range help.Commands {
+			if !strings.HasPrefix(example, path+" ") {
+				t.Fatalf("unrelated example %s", example)
+			}
+		}
+		for _, extra := range [][]string{nil, {"--id", "0"}, {"--id", "-1"}} {
+			out, stderr, err = executeForTest(append(append(args, "-s", "abc12345"), extra...)...)
+			if err == nil || out != "" || !strings.Contains(stderr, path+" --help") {
+				t.Fatalf("missing command help: %s", stderr)
+			}
+			assertInvalidArgsJSON(t, stderr)
+		}
 	}
 }

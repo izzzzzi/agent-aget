@@ -1,22 +1,37 @@
 package cli
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/chromedp/cdproto/network"
-	"github.com/chromedp/chromedp"
-
-	"github.com/izzzzzi/agent-aget/internal/browser"
-	"github.com/izzzzzi/agent-aget/internal/cookies"
 	profilestore "github.com/izzzzzi/agent-aget/internal/profile"
 	sessionstore "github.com/izzzzzi/agent-aget/internal/session"
 	"github.com/izzzzzi/agent-aget/internal/state"
 	"github.com/spf13/cobra"
 )
+
+// Keep the ownership check and session registration/removal in one critical section.
+func lockProfileTransition(name string) (func(), error) {
+	if err := profilestore.ValidateName(name); err != nil {
+		return nil, err
+	}
+	return profilestore.LockState(filepath.Join(state.BaseDir(), "profile-locks", strings.ToLower(name)))
+}
+
+func checkProfileAvailable(cmd *cobra.Command, name string) error {
+	sessions, err := sessionstore.NewRegistry(state.SessionsDir()).ListStrict()
+	if err != nil {
+		return writeError(cmd, "session_list_failed", err.Error(), nil)
+	}
+	for _, s := range sessions {
+		if strings.EqualFold(s.Profile, name) {
+			return writeError(cmd, "profile_in_use", "profile is already in use by session "+s.SID, map[string]any{"profile": name, "name": name, "sid": s.SID})
+		}
+	}
+	return nil
+}
 
 func newProfileCommand() *cobra.Command {
 	cmd := &cobra.Command{
@@ -33,13 +48,14 @@ func newProfileCommand() *cobra.Command {
 		newProfileListCommand(),
 		newProfileShowCommand(),
 		newProfileDeleteCommand(),
+		newProfileSaveCommand(),
+		newProfileEncryptCommand(),
 	)
 	return cmd
 }
 
 func newProfileCreateCommand() *cobra.Command {
 	var cookieInput string
-	var browserPath string
 	cmd := &cobra.Command{
 		Use:   "create NAME",
 		Short: "Create a persistent browser profile, optionally with cookies",
@@ -53,23 +69,24 @@ func newProfileCreateCommand() *cobra.Command {
 			name := args[0]
 			store := profilestore.NewStore(state.ProfileMetaPath())
 
-			if err := store.Create(name, cookieInput != ""); err != nil {
-				if errors.Is(err, profilestore.ErrExists) {
-					return writeError(cmd, "profile_exists", "profile already exists: "+name, map[string]any{"name": name})
-				}
-				if errors.Is(err, profilestore.ErrInvalidName) {
-					return writeError(cmd, "invalid_args", err.Error(), map[string]any{"name": name})
-				}
-				return writeError(cmd, "profile_create_failed", err.Error(), map[string]any{"name": name})
-			}
-
+			var err error
 			if cookieInput != "" {
-				if err := seedProfileCookies(name, cookieInput, browserPath); err != nil {
-					_ = store.Delete(name)
+				err = profilestore.SeedCookies(name, cookieInput)
+			} else {
+				err = store.Create(name, false)
+			}
+			if err != nil {
+				switch {
+				case errors.Is(err, profilestore.ErrExists):
+					return writeError(cmd, "profile_exists", "profile already exists: "+name, map[string]any{"name": name})
+				case errors.Is(err, profilestore.ErrInvalidName):
+					return writeError(cmd, "invalid_args", err.Error(), map[string]any{"name": name})
+				case cookieInput != "":
 					return writeError(cmd, "profile_cookie_failed", err.Error(), map[string]any{"name": name})
+				default:
+					return writeError(cmd, "profile_create_failed", err.Error(), map[string]any{"name": name})
 				}
 			}
-
 			return writeJSON(cmd, map[string]any{
 				"ok":               true,
 				"name":             name,
@@ -79,7 +96,6 @@ func newProfileCreateCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&cookieInput, "cookies", "", "cookies to seed (file path for Netscape format, or inline name=value pairs)")
-	cmd.Flags().StringVar(&browserPath, "browser-path", "", "browser binary path")
 	configureAgentHelp(cmd)
 	return cmd
 }
@@ -97,7 +113,10 @@ func newProfileListCommand() *cobra.Command {
 			}
 
 			// Enrich with whether a session is currently using each profile
-			sessions, _ := sessionstore.NewRegistry(state.SessionsDir()).List()
+			sessions, err := sessionstore.NewRegistry(state.SessionsDir()).ListStrict()
+			if err != nil {
+				return writeError(cmd, "session_list_failed", err.Error(), nil)
+			}
 			activeProfiles := map[string]bool{}
 			if sessions != nil {
 				for _, s := range sessions {
@@ -153,7 +172,10 @@ func newProfileShowCommand() *cobra.Command {
 				return writeError(cmd, "profile_show_failed", err.Error(), map[string]any{"name": name})
 			}
 
-			sessions, _ := sessionstore.NewRegistry(state.SessionsDir()).List()
+			sessions, err := sessionstore.NewRegistry(state.SessionsDir()).ListStrict()
+			if err != nil {
+				return writeError(cmd, "session_list_failed", err.Error(), nil)
+			}
 			active := false
 			if sessions != nil {
 				for _, s := range sessions {
@@ -192,16 +214,14 @@ func newProfileDeleteCommand() *cobra.Command {
 			name := args[0]
 			store := profilestore.NewStore(state.ProfileMetaPath())
 
-			// Check if profile is in use
-			sessions, _ := sessionstore.NewRegistry(state.SessionsDir()).List()
-			if sessions != nil {
-				for _, s := range sessions {
-					if s.Profile == name {
-						return writeError(cmd, "profile_in_use", "profile is currently in use by session "+s.SID, map[string]any{"name": name, "sid": s.SID})
-					}
-				}
+			release, lockErr := lockProfileTransition(name)
+			if lockErr != nil {
+				return writeError(cmd, "profile_lock_failed", lockErr.Error(), nil)
 			}
-
+			defer release()
+			if err := checkProfileAvailable(cmd, name); err != nil {
+				return err
+			}
 			if _, err := store.Get(name); err != nil {
 				if errors.Is(err, profilestore.ErrNotFound) {
 					return writeError(cmd, "profile_not_found", "profile not found: "+name, map[string]any{"name": name})
@@ -213,12 +233,6 @@ func newProfileDeleteCommand() *cobra.Command {
 				return writeError(cmd, "profile_delete_failed", err.Error(), map[string]any{"name": name})
 			}
 
-			// Remove the profile directory
-			profileDir := state.ProfileUserDataDir(name)
-			if err := os.RemoveAll(profileDir); err != nil {
-				return writeError(cmd, "profile_delete_failed", fmt.Sprintf("could not remove profile directory: %v", err), map[string]any{"name": name, "path": profileDir})
-			}
-
 			return writeJSON(cmd, map[string]any{"ok": true, "name": name})
 		},
 	}
@@ -226,95 +240,86 @@ func newProfileDeleteCommand() *cobra.Command {
 	return cmd
 }
 
-// seedProfileCookies launches a headless browser with the profile's user data dir,
-// injects cookies, and closes — persisting them on disk for future sessions.
-func seedProfileCookies(name, cookieInput, browserPath string) error {
-	resolved, err := browser.Resolve(browserPath)
-	if err != nil {
-		return fmt.Errorf("browser resolve: %w", err)
-	}
+func newProfileSaveCommand() *cobra.Command {
+	var sid string
+	cmd := &cobra.Command{
+		Use:   "save NAME",
+		Short: "Save browser session state (cookies + localStorage) to a profile",
+		Long: `Connects to a running browser session, captures cookies and localStorage,
+and saves them to a named profile. Future "aget open --profile NAME" calls
+will restore both cookies and localStorage, enabling SPA authentication
+that relies on localStorage tokens.`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 1 {
+				return writeInvalidArgs(cmd, "exactly one NAME argument is required")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			name := args[0]
 
-	parsedCookies, err := cookies.ParseCookies(cookieInput)
-	if err != nil {
-		return fmt.Errorf("parse cookies: %w", err)
-	}
-	if len(parsedCookies) == 0 {
-		return fmt.Errorf("0 valid cookies parsed from input")
-	}
+			if err := profilestore.ValidateName(name); err != nil {
+				return writeError(cmd, "invalid_args", err.Error(), map[string]any{"name": name})
+			}
 
-	targetURL := "https://" + name + ".ru"
-	normalizedCookies := profileCookieParams(parsedCookies, targetURL)
-	if len(normalizedCookies) == 0 {
-		return fmt.Errorf("0 cookies remained after normalization")
+			// Validate sid
+			if sid == "" {
+				return writeInvalidArgs(cmd, "--sid is required")
+			}
+
+			// Look up session to get debug URL
+			record, err := lookupSession(cmd, sid)
+			if err != nil {
+				return err
+			}
+
+			release, lockErr := lockProfileTransition(name)
+			if lockErr != nil {
+				return writeError(cmd, "profile_lock_failed", lockErr.Error(), nil)
+			}
+			defer release()
+			// Collect cookies from the browser
+			cookieFile := state.ProfileCookieFile(name)
+			storageFile := state.ProfileStorageFile(name)
+
+			cookiesSaved, storageSaved, err := saveBrowserState(record.DebugURL, name, record.TargetID, record.FrameID)
+			if err != nil {
+				return writeError(cmd, "save_failed", err.Error(), nil)
+			}
+			return writeJSON(cmd, map[string]any{
+				"ok":            true,
+				"name":          name,
+				"cookies_saved": cookiesSaved,
+				"storage_saved": storageSaved,
+				"cookie_path":   cookieFile,
+				"storage_path":  storageFile,
+			})
+		},
 	}
-
-	port, err := browser.FindFreePort()
-	if err != nil {
-		return fmt.Errorf("find port: %w", err)
-	}
-
-	userDataDir := state.ProfileUserDataDir(name)
-	process, err := browser.Launch(browser.LaunchOptions{
-		BinaryPath:  resolved.Path,
-		BrowserName: resolved.Browser,
-		UserDataDir: userDataDir,
-		Port:        port,
-		Headless:    true,
-	})
-	if err != nil {
-		return fmt.Errorf("launch browser: %w", err)
-	}
-	defer func() { _ = process.Stop() }()
-
-	// Wait for CDP port
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := waitForCDPPort(ctx, process.DebugURL); err != nil {
-		return fmt.Errorf("cdp port: %w", err)
-	}
-
-	// Inject cookies via a temporary CDP connection
-	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), process.DebugURL)
-	defer allocCancel()
-	tabCtx, _ := chromedp.NewContext(allocCtx)
-
-	if err := chromedp.Run(tabCtx, cookies.InjectCookiesAction(normalizedCookies)); err != nil {
-		return fmt.Errorf("inject cookies: %w", err)
-	}
-
-	return nil
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id to save state from")
+	configureAgentHelp(cmd)
+	return cmd
 }
 
-func profileCookieParams(parsedCookies []*network.CookieParam, targetURL string) []*network.CookieParam {
-	var normalized []*network.CookieParam
-	for _, c := range parsedCookies {
-		if c == nil || c.Name == "" {
-			continue
+func newProfileEncryptCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "encrypt NAME", Short: "Encrypt exported cookies and localStorage with AGET_ENCRYPTION_KEY", Args: func(cmd *cobra.Command, args []string) error {
+		if len(args) != 1 {
+			return writeInvalidArgs(cmd, "exactly one profile name is required")
 		}
-
-		cp := &network.CookieParam{
-			Name:      c.Name,
-			Value:     c.Value,
-			URL:       c.URL,
-			Domain:    c.Domain,
-			Path:      c.Path,
-			Secure:    c.Secure,
-			HTTPOnly:  c.HTTPOnly,
-			SameSite:  c.SameSite,
-			Expires:   c.Expires,
-			Priority:  c.Priority,
-			SameParty: c.SameParty,
+		return nil
+	}, RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+		release, lockErr := lockProfileTransition(name)
+		if lockErr != nil {
+			return writeError(cmd, "profile_lock_failed", lockErr.Error(), nil)
 		}
-		if cp.Path == "" {
-			cp.Path = "/"
+		defer release()
+		err := profilestore.NewStore(state.ProfileMetaPath()).EncryptSidecars(name, state.ProfileCookieFile(name), state.ProfileStorageFile(name))
+		if err != nil {
+			return writeError(cmd, "profile_encrypt_failed", err.Error(), nil)
 		}
-		if cp.Domain == "" && cp.URL == "" {
-			cp.URL = targetURL
-		}
-		if cp.Domain == "" && cp.URL == "" {
-			continue
-		}
-		normalized = append(normalized, cp)
-	}
-	return normalized
+		return writeJSON(cmd, map[string]any{"ok": true, "name": name, "encrypted": true})
+	}}
+	configureAgentHelp(cmd)
+	return cmd
 }

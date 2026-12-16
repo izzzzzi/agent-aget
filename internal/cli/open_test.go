@@ -1,13 +1,17 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/izzzzzi/agent-aget/internal/browser"
 )
 
 func TestOpenRequiresURL(t *testing.T) {
@@ -63,6 +67,9 @@ func TestOpenReturnsCommandMapAndSessionName(t *testing.T) {
 		OK      bool   `json:"ok"`
 		SID     string `json:"sid"`
 		Session string `json:"session"`
+		Record  struct {
+			TargetID string `json:"target_id"`
+		} `json:"record"`
 		Browser struct {
 			Path     string `json:"path"`
 			PID      int    `json:"pid"`
@@ -89,6 +96,9 @@ func TestOpenReturnsCommandMapAndSessionName(t *testing.T) {
 	if !got.OK {
 		t.Fatalf("ok = false")
 	}
+	if got.Record.TargetID != "test-page-target" {
+		t.Fatalf("open did not pin its browser target: %q", got.Record.TargetID)
+	}
 	if got.SID == "" {
 		t.Fatalf("sid missing in %#v", got)
 	}
@@ -102,15 +112,16 @@ func TestOpenReturnsCommandMapAndSessionName(t *testing.T) {
 		t.Fatalf("page.url = %q", got.Page.URL)
 	}
 
+	scopedSID := got.SID + " --tab test-page-target --frame main"
 	want := map[string]string{
-		"snapshot":   "aget page snapshot -s " + got.SID,
-		"read":       "aget page read -s " + got.SID,
-		"click_ref":  "aget page click -s " + got.SID + " --ref REF",
-		"fill_ref":   "aget page fill -s " + got.SID + " --ref REF --text TEXT",
-		"wait":       "aget page wait -s " + got.SID + " --text TEXT",
-		"get":        "aget page get -s " + got.SID + " text --ref REF",
-		"batch":      "aget batch -s " + got.SID + " --stdin",
-		"screenshot": "aget page screenshot -s " + got.SID,
+		"snapshot":   "aget page snapshot -s " + scopedSID,
+		"read":       "aget page read -s " + scopedSID,
+		"click_ref":  "aget page click -s " + scopedSID + " --ref REF",
+		"fill_ref":   "aget page fill -s " + scopedSID + " --ref REF --text TEXT",
+		"wait":       "aget page wait -s " + scopedSID + " --text TEXT",
+		"get":        "aget page get -s " + scopedSID + " text --ref REF",
+		"batch":      "aget batch -s " + scopedSID + " --stdin",
+		"screenshot": "aget page screenshot -s " + scopedSID,
 		"close":      "aget session close -s " + got.SID,
 	}
 	for key, value := range want {
@@ -218,11 +229,177 @@ func writeFakeBrowser(t *testing.T) string {
 	return exe
 }
 
+func testProfileOpen(t *testing.T, launch func(browser.LaunchOptions) (*browser.Process, error)) (string, string, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cloakbrowser")
+	if err := os.WriteFile(path, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newRootCommand(launch)
+	var out, stderr bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"open", "https://example.com", "--browser-path", path, "--profile", "research"})
+	err := cmd.Execute()
+	return out.String(), stderr.String(), err
+}
+
+func TestOpenPersistsProfileFingerprint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake executable is not portable to windows")
+	}
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+
+	restore := replaceOpenPageWaiterForTest(t, func(ctx context.Context, debugURL, url string) error {
+		return nil
+	})
+	defer restore()
+
+	if _, stderr, err := executeForTest("profile", "create", "research"); err != nil {
+		t.Fatalf("profile create failed: %v stderr=%s", err, stderr)
+	}
+
+	openOnce := func() (string, string) {
+		var fingerprint string
+		stdout, stderr, err := testProfileOpen(t, func(opts browser.LaunchOptions) (*browser.Process, error) {
+			fingerprint = opts.Fingerprint
+			return &browser.Process{}, nil
+		})
+		if err != nil || fingerprint == "" {
+			t.Fatalf("missing launch fingerprint: %v %s", err, stderr)
+		}
+		var got struct{ SID string }
+		if err = json.Unmarshal([]byte(stdout), &got); err != nil {
+			t.Fatal(err)
+		}
+		if _, stderr, err := executeForTest("session", "close", "-s", got.SID); err != nil {
+			t.Fatalf("session close failed: %v stderr=%s", err, stderr)
+		}
+		return got.SID, fingerprint
+	}
+
+	_, first := openOnce()
+	_, second := openOnce()
+
+	if first != second {
+		t.Fatalf("fingerprint changed between profile opens: %q != %q", first, second)
+	}
+}
+
 func replaceOpenPageWaiterForTest(t *testing.T, waiter func(context.Context, string, string) error) func() {
 	t.Helper()
 	old := waitForOpenPage
+	oldTarget := resolveOpenTarget
 	waitForOpenPage = waiter
+	resolveOpenTarget = func(context.Context, string, string) (string, error) { return "test-page-target", nil }
 	return func() {
 		waitForOpenPage = old
+		resolveOpenTarget = oldTarget
+	}
+}
+
+func TestOpenRejectsLegacyStorageBeforeLaunching(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake browser is not portable to Windows")
+	}
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+
+	if _, stderr, err := executeForTest("profile", "create", "research"); err != nil {
+		t.Fatalf("create profile: %v %s", err, stderr)
+	}
+	writeProfileStorageFixture(t, `{"token":"synthetic"}`)
+	stdout, stderr, err := testProfileOpen(t, func(browser.LaunchOptions) (*browser.Process, error) {
+		t.Fatal("browser launched before validation")
+		return nil, nil
+	})
+	if err == nil || stdout != "" || !strings.Contains(stderr, "profile_storage_failed") || !strings.Contains(stderr, "profile save") {
+		t.Fatalf("legacy storage accepted: stdout=%s stderr=%s error=%v", stdout, stderr, err)
+	}
+
+}
+
+func TestOpenCleansUpAndRecovers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix fixture")
+	}
+	dir := t.TempDir()
+	t.Setenv("AGET_STATE_DIR", dir)
+	path := writeFakeBrowser(t)
+	fail := true
+	defer replaceOpenPageWaiterForTest(t, func(context.Context, string, string) error {
+		if fail {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})()
+	open := func() (string, string, error) {
+		return executeForTest("open", "https://example.com", "--browser-path", path)
+	}
+	if _, _, err := open(); err == nil {
+		t.Fatal("launch succeeded")
+	}
+	if entries, err := os.ReadDir(filepath.Join(dir, "profiles")); err != nil || len(entries) != 0 {
+		t.Fatalf("cleanup: %v %v", entries, err)
+	}
+	fail = false
+	out, stderr, err := open()
+	if err != nil {
+		t.Fatal(stderr)
+	}
+	var rec struct{ SID string }
+	if err = json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := closeSession(rec.SID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProfileCrashGCAndReopen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix fixture")
+	}
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	path := writeFakeBrowser(t)
+	defer replaceOpenPageWaiterForTest(t, func(context.Context, string, string) error { return nil })()
+	if _, stderr, err := executeForTest("profile", "create", "work"); err != nil {
+		t.Fatal(stderr)
+	}
+	open := func() (string, string, error) {
+		return executeForTest("open", "https://example.com", "--browser-path", path, "--profile", "work")
+	}
+	out, stderr, err := open()
+	if err != nil {
+		t.Fatal(stderr)
+	}
+	var rec struct {
+		SID     string
+		Browser struct{ PID int }
+	}
+	if err = json.Unmarshal([]byte(out), &rec); err != nil || rec.Browser.PID <= 0 {
+		t.Fatal("invalid fixture")
+	}
+	p, err := os.FindProcess(rec.Browser.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, err = executeForTest("session", "gc"); err != nil {
+		t.Fatal(stderr)
+	}
+	out, stderr, err = open()
+	if err != nil {
+		t.Fatal(stderr)
+	}
+	if err = json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = closeSession(rec.SID); err != nil {
+		t.Fatal(err)
 	}
 }

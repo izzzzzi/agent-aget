@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -116,5 +117,43 @@ func TestDoctorHelpReturnsAgentHelp(t *testing.T) {
 	}
 	if got["command_group"] != "doctor" {
 		t.Fatalf("command_group = %v, want doctor", got["command_group"])
+	}
+}
+
+func TestDoctorValidatesProfileEncryptionWithoutKeyDisclosure(t *testing.T) {
+	for _, tc := range []struct {
+		name, key string
+		wantOK    bool
+	}{{"unset", "", true}, {"valid", strings.Repeat("a", 64), true}, {"short", "private-invalid", false}, {"nonhex", strings.Repeat("z", 64), false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGET_STATE_DIR", t.TempDir())
+			t.Setenv("AGET_ENCRYPTION_KEY", tc.key)
+			stdout, stderr, _ := executeForTest("doctor")
+			var result struct {
+				Checks []struct {
+					Name    string
+					OK      bool
+					Message string
+				}
+			}
+			if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, check := range result.Checks {
+				if check.Name == "profile_encryption" {
+					found = true
+					if check.OK != tc.wantOK {
+						t.Fatalf("encryption check: %#v", check)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("profile_encryption check missing")
+			}
+			if tc.key != "" && strings.Contains(stdout+stderr, tc.key) {
+				t.Fatal("doctor disclosed encryption key")
+			}
+		})
 	}
 }

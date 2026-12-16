@@ -26,7 +26,7 @@ func TestInstallPathsUseVersionAndPlatform(t *testing.T) {
 	t.Setenv(CacheEnv, root)
 	entry := Platform{ExecutablePath: "chrome-linux64/chrome"}
 
-	paths, err := Paths("148.0.7778.98", "linux-x64", entry)
+	paths, err := PathsForManifest(Manifest{Browser: "chrome-for-testing", Version: "148.0.7778.98"}, "linux-x64", entry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,9 +78,9 @@ func TestPathsRejectsUnsafeExecutablePath(t *testing.T) {
 	}
 	for _, executablePath := range tests {
 		t.Run(executablePath, func(t *testing.T) {
-			_, err := Paths("148.0.7778.98", "linux-x64", Platform{ExecutablePath: executablePath})
+			_, err := PathsForManifest(Manifest{Browser: "chrome-for-testing", Version: "148.0.7778.98"}, "linux-x64", Platform{ExecutablePath: executablePath})
 			if err == nil {
-				t.Fatalf("Paths() error = nil, want error")
+				t.Fatalf("PathsForManifest() error = nil, want error")
 			}
 		})
 	}
@@ -109,9 +109,9 @@ func TestPathsRejectsUnsafeVersionAndPlatform(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Paths(tt.version, tt.platform, entry)
+			_, err := PathsForManifest(Manifest{Browser: "chrome-for-testing", Version: tt.version}, tt.platform, entry)
 			if err == nil {
-				t.Fatalf("Paths() error = nil, want error")
+				t.Fatalf("PathsForManifest() error = nil, want error")
 			}
 		})
 	}
@@ -125,7 +125,7 @@ func TestStatusDetectsInstalledExecutable(t *testing.T) {
 	t.Setenv(CacheEnv, root)
 	entry := Platform{ExecutablePath: "chrome-linux64/chrome"}
 
-	paths, err := Paths("148.0.7778.98", "linux-x64", entry)
+	paths, err := PathsForManifest(Manifest{Browser: "chrome-for-testing", Version: "148.0.7778.98"}, "linux-x64", entry)
 	if err != nil {
 		t.Fatal(err)
 	}

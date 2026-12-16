@@ -18,10 +18,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var newChromeDPDriver = func(parent context.Context, debugURL string) (cdp.Driver, error) {
-	return cdp.NewChromeDPDriver(parent, debugURL)
-}
-
 var pageCommandTimeout = 30 * time.Second
 
 func newPageCommand() *cobra.Command {
@@ -34,6 +30,7 @@ func newPageCommand() *cobra.Command {
 		},
 	}
 	configureAgentHelp(cmd)
+	addContextFlags(cmd)
 	cmd.AddCommand(
 		newPageReadCommand(),
 		newPageSnapshotCommand(),
@@ -56,6 +53,10 @@ func newPageCommand() *cobra.Command {
 		newPageUploadCommand(),
 		newPageDialogAcceptCommand(),
 		newPageDialogDismissCommand(),
+		newPageNetworkCommand(),
+		newPageNavigateCommand(),
+		newPageReloadCommand(),
+		newPDFCommand(), newDownloadCommand(), newConsoleCommand(),
 	)
 	return cmd
 }
@@ -77,10 +78,11 @@ func newPageReadCommand() *cobra.Command {
 			ctx, cancel := pageOperationContext()
 			defer cancel()
 
-			driver, err := newChromeDPDriver(ctx, record.DebugURL)
+			driver, err := pageDriver(ctx, record)
 			if err != nil {
 				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
 			}
+			defer driver.Close(context.Background())
 
 			cleanMode := resolveCleanMode(cmd, record.Clean, cleanFlag, noCleanFlag)
 			result, err := page.NewService(driver).Read(ctx, page.ReadOptions{Limit: limit, Clean: cleanMode})
@@ -115,248 +117,33 @@ func resolveCleanMode(cmd *cobra.Command, sessionDefault, cleanFlag, noCleanFlag
 	return sessionDefault
 }
 
-func newPageFindCommand() *cobra.Command {
-	var sid string
-	var role, name, text, placeholder, testid string
-	var nth int
-	var action string
-	var actionText string
-	var selectValue string
-	cmd := &cobra.Command{
-		Use:   "find",
-		Short: "Find an element by semantic locator (role/name/text/placeholder/testid) and optionally act on it",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			criteria := cdp.FindCriteria{
-				Role:        role,
-				Name:        name,
-				Text:        text,
-				Placeholder: placeholder,
-				TestID:      testid,
-				Nth:         nth,
-			}
-			if criteria.IsEmpty() {
-				return writeInvalidArgs(cmd, "at least one locator flag required (--role, --name, --text, --placeholder, --testid, --nth)")
-			}
-			if err := validateFindAction(cmd, action, actionText, selectValue); err != nil {
-				return err
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, false)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-
-			selector, err := svc.Find(ctx, criteria)
-			if err != nil {
-				return writeFindError(cmd, sid, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid, "selector": selector}
-			if action == "" {
-				return writeJSON(cmd, payload)
-			}
-
-			target := page.ActionTarget{SID: sid, Selector: selector}
-			var actErr error
-			switch action {
-			case "click":
-				actErr = svc.ClickTarget(ctx, target)
-			case "fill":
-				actErr = svc.Fill(ctx, page.FillOptions{Target: target, Text: actionText})
-				payload["text_len"] = len(actionText)
-			case "type":
-				actErr = svc.TypeTarget(ctx, target, actionText)
-				payload["text_len"] = len(actionText)
-			case "select":
-				actErr = svc.Select(ctx, target, selectValue)
-			case "check":
-				actErr = svc.Check(ctx, target)
-			case "uncheck":
-				actErr = svc.Uncheck(ctx, target)
-			case "hover":
-				actErr = svc.Hover(ctx, target)
-			case "focus":
-				actErr = svc.Focus(ctx, target)
-			default:
-				return writeInvalidArgs(cmd, "unknown action: "+action)
-			}
-			if actErr != nil {
-				return writePageActionError(cmd, sid, selector, "", actErr)
-			}
-			payload["action"] = action
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&role, "role", "", "ARIA role (button, link, textbox, checkbox, ...)")
-	cmd.Flags().StringVar(&name, "name", "", "accessible name (aria-label, associated label, or text)")
-	cmd.Flags().StringVar(&text, "text", "", "visible text substring")
-	cmd.Flags().StringVar(&placeholder, "placeholder", "", "input placeholder substring")
-	cmd.Flags().StringVar(&testid, "testid", "", "data-testid value (exact)")
-	cmd.Flags().IntVar(&nth, "nth", 0, "1-based index to disambiguate multiple matches")
-	cmd.Flags().StringVar(&action, "action", "", "action to perform on the match: click, fill, type, select, check, uncheck, hover, focus")
-	cmd.Flags().StringVar(&actionText, "action-text", "", "text for fill/type actions")
-	cmd.Flags().StringVar(&selectValue, "value", "", "value for the select action")
-	configureAgentHelp(cmd)
-	return cmd
+// addConfirmFlag registers the shared --confirm flag that lets agents
+// explicitly override RequireConfirm policy rules for mutating actions.
+func addConfirmFlag(cmd *cobra.Command) {
+	cmd.Flags().Bool("confirm", false, "override RequireConfirm policy rules")
 }
 
-func validateFindAction(cmd *cobra.Command, action, actionText, selectValue string) error {
-	switch action {
-	case "", "click", "check", "uncheck", "hover", "focus":
-		return nil
-	case "fill", "type":
-		if actionText == "" {
-			return writeInvalidArgs(cmd, action+" action requires --action-text")
-		}
-		return nil
-	case "select":
-		if selectValue == "" {
-			return writeInvalidArgs(cmd, "select action requires --value")
-		}
-		return nil
-	default:
-		return writeInvalidArgs(cmd, "unknown action: "+action)
+// applyConfirmFlag promotes the service to confirmed when the caller passed
+// --confirm. Commands without the flag leave the service unchanged.
+func applyConfirmFlag(cmd *cobra.Command, svc *page.Service) *page.Service {
+	if flag := cmd.Flags().Lookup("confirm"); flag != nil && flag.Value.String() == "true" {
+		return svc.WithConfirmed(true)
 	}
-}
-
-func writeFindError(cmd *cobra.Command, sid string, err error) error {
-	details := map[string]any{"sid": sid}
-	if errors.Is(err, cdp.ErrNoMatch) {
-		details["hint"] = "loosen the locator or run `aget page snapshot -s " + sid + "`"
-		return writeError(cmd, "locator_no_match", err.Error(), details)
-	}
-	if errors.Is(err, cdp.ErrAmbiguousMatch) {
-		details["hint"] = "add --nth N or a more specific locator"
-		return writeError(cmd, "locator_ambiguous", err.Error(), details)
-	}
-	return writeError(cmd, "page_find_failed", err.Error(), details)
-}
-
-func newPageClickCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	var force bool
-	var clickConfirm bool
-	cmd := &cobra.Command{
-		Use:   "click",
-		Short: "Click an element on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			svc = svc.WithConfirmed(clickConfirm)
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			var clickErr error
-			if force {
-				clickErr = svc.ClickForceTarget(ctx, target)
-			} else {
-				clickErr = svc.ClickTarget(ctx, target)
-			}
-			if clickErr != nil {
-				return writePageActionError(cmd, sid, selector, ref, clickErr)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			if force {
-				payload["force"] = true
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	cmd.Flags().BoolVar(&force, "force", false, "force click via CDP mouse events at element coordinates")
-	cmd.Flags().BoolVar(&clickConfirm, "confirm", false, "override RequireConfirm policy rules")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageTypeCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	var text string
-	cmd := &cobra.Command{
-		Use:   "type",
-		Short: "Type text into an element on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			if !cmd.Flags().Changed("text") {
-				return writeInvalidArgs(cmd, "text required")
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, ref != "")
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.TypeTarget(ctx, target, text); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid, "text_len": len(text)}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	cmd.Flags().StringVar(&text, "text", "", "text to type")
-	configureAgentHelp(cmd)
-	return cmd
+	return svc
 }
 
 func newPageSnapshotCommand() *cobra.Command {
 	var sid string
 	var diff bool
+	var diffOnly, noLinks bool
 	cmd := &cobra.Command{
 		Use:   "snapshot",
 		Short: "Capture an agent-friendly page snapshot",
 		Args:  noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if noLinks && (diff || diffOnly) {
+				return writeInvalidArgs(cmd, "use --no-links for a form snapshot or --diff/--diff-only for changes")
+			}
 			record, err := lookupSession(cmd, sid)
 			if err != nil {
 				return err
@@ -368,200 +155,22 @@ func newPageSnapshotCommand() *cobra.Command {
 			if err != nil {
 				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
 			}
-			result, err := svc.Snapshot(ctx, page.SnapshotOptions{SID: sid, Diff: diff})
+			defer svc.Close(context.Background())
+			result, err := svc.Snapshot(ctx, page.SnapshotOptions{SID: sid, Diff: diff || diffOnly, NoLinks: noLinks})
 			if err != nil {
 				return writeError(cmd, "page_snapshot_failed", err.Error(), map[string]any{"sid": sid})
 			}
+			if diffOnly {
+				return writeJSON(cmd, map[string]any{"ok": true, "sid": sid, "url": result.URL, "title": result.Title, "target_id": record.TargetID, "frame_id": record.FrameID, "diff": result.Diff})
+			}
+			result.NextCommands = contextCommands(result.NextCommands, record)
 			return writeJSON(cmd, result)
 		},
 	}
 	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
+	cmd.Flags().BoolVar(&noLinks, "no-links", false, "omit links from output while saving all refs; use without diff flags")
 	cmd.Flags().BoolVar(&diff, "diff", false, "include the delta (added/removed/changed elements) versus the previous snapshot of this session")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageActionCommand(name string, needsText bool) *cobra.Command {
-	var sid string
-	var selector string
-	var text string
-	cmd := &cobra.Command{
-		Use:   name,
-		Short: fmt.Sprintf("%s elements on the current page", name),
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if selector == "" {
-				return writeInvalidArgs(cmd, "selector required")
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			driver, err := newChromeDPDriver(ctx, record.DebugURL)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-
-			svc := page.NewService(driver)
-			if needsText {
-				if err := svc.Type(ctx, selector, text); err != nil {
-					return writeError(cmd, "page_action_failed", err.Error(), map[string]any{"sid": sid, "selector": selector})
-				}
-			} else if err := svc.Click(ctx, selector); err != nil {
-				return writeError(cmd, "page_action_failed", err.Error(), map[string]any{"sid": sid, "selector": selector})
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid, "selector": selector}
-			if needsText {
-				payload["text_len"] = len(text)
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	if needsText {
-		cmd.Flags().StringVar(&text, "text", "", "text to type")
-	}
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageFillCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	var text string
-	cmd := &cobra.Command{
-		Use:   "fill",
-		Short: "Clear and fill an element on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			if !cmd.Flags().Changed("text") {
-				return writeInvalidArgs(cmd, "text required")
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.Fill(ctx, page.FillOptions{Target: target, Text: text}); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-			payload := map[string]any{"ok": true, "sid": sid, "text_len": len(text)}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	cmd.Flags().StringVar(&text, "text", "", "text to fill")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPagePressCommand() *cobra.Command {
-	var sid string
-	var key string
-	cmd := &cobra.Command{
-		Use:   "press",
-		Short: "Press a key on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if key == "" {
-				return writeInvalidArgs(cmd, "key required")
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, false)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			if err := svc.Press(ctx, page.PressOptions{Key: key}); err != nil {
-				return writeError(cmd, "page_action_failed", err.Error(), map[string]any{"sid": sid, "key": key})
-			}
-			return writeJSON(cmd, map[string]any{"ok": true, "sid": sid, "key": key})
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&key, "key", "", "key to press")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageWaitCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	var text string
-	var url string
-	var load string
-	var appear string
-	cmd := &cobra.Command{
-		Use:   "wait",
-		Short: "Wait for a page condition",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if countNonEmpty(selector, ref, text, url, load, appear) != 1 {
-				return writeInvalidArgs(cmd, "exactly one wait condition required")
-			}
-			if selector != "" && ref != "" {
-				return writeInvalidArgs(cmd, "selector and ref are mutually exclusive")
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, ref != "" || appear != "")
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-
-			if appear != "" {
-				err = svc.WaitAppearTarget(ctx, page.ActionTarget{SID: sid, Selector: appear})
-			} else {
-				err = svc.Wait(ctx, page.WaitOptions{Target: page.ActionTarget{SID: sid, Selector: selector, Ref: ref}, Text: text, URL: url, Load: load})
-			}
-			if err != nil {
-				return writeError(cmd, "page_wait_timeout", err.Error(), map[string]any{"sid": sid})
-			}
-			return writeJSON(cmd, map[string]any{"ok": true, "sid": sid})
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	cmd.Flags().StringVar(&text, "text", "", "text to wait for")
-	cmd.Flags().StringVar(&url, "url", "", "url substring or pattern")
-	cmd.Flags().StringVar(&load, "load", "", "load state")
-	cmd.Flags().StringVar(&appear, "appear", "", "css selector to wait for element to appear in DOM")
+	cmd.Flags().BoolVar(&diffOnly, "diff-only", false, "return only the delta while storing the full snapshot for ref actions")
 	configureAgentHelp(cmd)
 	return cmd
 }
@@ -589,6 +198,7 @@ func newPageScrollCommand() *cobra.Command {
 			if err != nil {
 				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
 			}
+			defer svc.Close(context.Background())
 			if err := svc.Scroll(ctx, page.ScrollOptions{Direction: direction, Pixels: pixels}); err != nil {
 				return writeError(cmd, "page_action_failed", err.Error(), map[string]any{"sid": sid, "direction": direction})
 			}
@@ -639,9 +249,10 @@ func newPageGetCommand() *cobra.Command {
 			if err != nil {
 				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
 			}
+			defer svc.Close(context.Background())
 			value, err := svc.Get(ctx, page.GetOptions{Kind: kind, Target: page.ActionTarget{SID: sid, Selector: selector, Ref: ref}})
 			if err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
+				return writePageActionError(cmd, record, selector, ref, err)
 			}
 			return writeJSON(cmd, map[string]any{"ok": true, "sid": sid, "kind": kind, "value": value})
 		},
@@ -673,6 +284,7 @@ func newPageScreenshotCommand() *cobra.Command {
 			if err != nil {
 				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
 			}
+			defer svc.Close(context.Background())
 
 			if path == "" {
 				path = filepath.Join(state.ArtifactsDir(), sid+".png")
@@ -714,100 +326,6 @@ func newPageScreenshotCommand() *cobra.Command {
 	return cmd
 }
 
-func newPageSelectCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	var value string
-	cmd := &cobra.Command{
-		Use:   "select",
-		Short: "Select an option in a dropdown on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			if value == "" {
-				return writeInvalidArgs(cmd, "value required")
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.Select(ctx, target, value); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	cmd.Flags().StringVar(&value, "value", "", "option value or visible text")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageIsCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	cmd := &cobra.Command{
-		Use:   "is PROP",
-		Short: "Check element state: visible, hidden, enabled, disabled, checked, editable, focused",
-		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) != 1 {
-				return writeInvalidArgs(cmd, "exactly one property is required")
-			}
-			return nil
-		},
-		RunE: func(cmd *cobra.Command, args []string) error {
-			prop := args[0]
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			result, err := svc.Is(ctx, target, prop)
-			if err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-			return writeJSON(cmd, map[string]any{"ok": true, "sid": sid, "prop": prop, "value": result})
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
 func newPageJSCommand() *cobra.Command {
 	var sid string
 	var expr string
@@ -834,6 +352,8 @@ func newPageJSCommand() *cobra.Command {
 			if err != nil {
 				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
 			}
+			defer svc.Close(context.Background())
+			svc = applyConfirmFlag(cmd, svc)
 			expression := expr
 			fromFile := file != ""
 			if fromFile {
@@ -841,11 +361,20 @@ func newPageJSCommand() *cobra.Command {
 				if err != nil {
 					return writeError(cmd, "page_action_failed", "invalid file path", map[string]any{"sid": sid})
 				}
-				safeRoots := []string{os.TempDir(), state.ArtifactsDir()}
+				// Resolve symlinks on both sides: on macOS /tmp and the temp dir
+				// are symlinked (/private/...), so lexical checks alone both
+				// reject valid paths and can be bypassed.
+				if canonical, err := filepath.EvalSymlinks(resolved); err == nil {
+					resolved = canonical
+				}
+				safeRoots := []string{os.TempDir(), "/tmp", state.ArtifactsDir()}
 				allowed := false
 				for _, root := range safeRoots {
+					if canonical, err := filepath.EvalSymlinks(root); err == nil {
+						root = canonical
+					}
 					rel, err := filepath.Rel(root, resolved)
-					if err == nil && !strings.HasPrefix(rel, "..") {
+					if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 						allowed = true
 						break
 					}
@@ -873,296 +402,7 @@ func newPageJSCommand() *cobra.Command {
 	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
 	cmd.Flags().StringVar(&expr, "expr", "", "JavaScript expression")
 	cmd.Flags().StringVar(&file, "file", "", "JavaScript file to execute")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageCheckCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	cmd := &cobra.Command{
-		Use:   "check",
-		Short: "Check a checkbox or radio button on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.Check(ctx, target); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageUncheckCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	cmd := &cobra.Command{
-		Use:   "uncheck",
-		Short: "Uncheck a checkbox on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.Uncheck(ctx, target); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageHoverCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	cmd := &cobra.Command{
-		Use:   "hover",
-		Short: "Hover over an element on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.Hover(ctx, target); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageFocusCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	cmd := &cobra.Command{
-		Use:   "focus",
-		Short: "Focus an element on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.Focus(ctx, target); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageUploadCommand() *cobra.Command {
-	var sid string
-	var selector string
-	var ref string
-	var filePath string
-	cmd := &cobra.Command{
-		Use:   "upload",
-		Short: "Upload files to a file input on the current page",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateSelectorOrRef(cmd, selector, ref); err != nil {
-				return err
-			}
-			if filePath == "" {
-				return writeInvalidArgs(cmd, "file required")
-			}
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, true)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			target := page.ActionTarget{SID: sid, Selector: selector, Ref: ref}
-			if err := svc.Upload(ctx, target, []string{filePath}); err != nil {
-				return writePageActionError(cmd, sid, selector, ref, err)
-			}
-
-			payload := map[string]any{"ok": true, "sid": sid}
-			if selector != "" {
-				payload["selector"] = selector
-			}
-			if ref != "" {
-				payload["ref"] = ref
-			}
-			return writeJSON(cmd, payload)
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&selector, "selector", "", "css selector")
-	cmd.Flags().StringVar(&ref, "ref", "", "snapshot ref")
-	cmd.Flags().StringVar(&filePath, "file", "", "path to file")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageDialogAcceptCommand() *cobra.Command {
-	var sid string
-	var text string
-	cmd := &cobra.Command{
-		Use:   "dialog-accept",
-		Short: "Auto-accept the next browser dialog (alert/confirm/prompt)",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, false)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			if err := svc.DialogAccept(ctx, text); err != nil {
-				return writeError(cmd, "page_action_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			return writeJSON(cmd, map[string]any{"ok": true, "sid": sid})
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
-	cmd.Flags().StringVar(&text, "text", "", "prompt response text")
-	configureAgentHelp(cmd)
-	return cmd
-}
-
-func newPageDialogDismissCommand() *cobra.Command {
-	var sid string
-	cmd := &cobra.Command{
-		Use:   "dialog-dismiss",
-		Short: "Auto-dismiss the next browser dialog (alert/confirm/prompt)",
-		Args:  noPositionalArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			record, err := lookupSession(cmd, sid)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := pageOperationContext()
-			defer cancel()
-
-			svc, err := pageServiceForRecord(ctx, record, false)
-			if err != nil {
-				return writeError(cmd, "page_connect_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			if err := svc.DialogDismiss(ctx); err != nil {
-				return writeError(cmd, "page_action_failed", err.Error(), map[string]any{"sid": sid})
-			}
-			return writeJSON(cmd, map[string]any{"ok": true, "sid": sid})
-		},
-	}
-	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
+	addConfirmFlag(cmd)
 	configureAgentHelp(cmd)
 	return cmd
 }
@@ -1172,17 +412,22 @@ func pageOperationContext() (context.Context, context.CancelFunc) {
 }
 
 func pageServiceForRecord(ctx context.Context, record sessionstore.Record, withRefs bool) (*page.Service, error) {
-	driver, err := newChromeDPDriver(ctx, record.DebugURL)
+	driver, err := pageDriver(ctx, record)
 	if err != nil {
 		return nil, err
 	}
 	var svc *page.Service
 	if withRefs {
-		svc = page.NewServiceWithRefs(driver, snapshot.NewStore(state.SnapshotsDir()))
+		svc = page.NewServiceWithRefs(driver, snapshot.NewStore(state.SnapshotsDir())).WithContext(record.TargetID, record.FrameID)
 	} else {
 		svc = page.NewService(driver)
 	}
-	if p, err := loadPolicy(); err == nil && p != nil {
+	p, err := loadPolicy()
+	if err != nil {
+		_ = driver.Close(context.Background())
+		return nil, fmt.Errorf("policy load: %w", err)
+	}
+	if p != nil {
 		svc = svc.WithPolicy(p)
 	}
 	return svc, nil
@@ -1203,7 +448,30 @@ func loadPolicy() (*policy.Policy, error) {
 	return policy.Load(path)
 }
 
-func writePageActionError(cmd *cobra.Command, sid, selector, ref string, err error) error {
+func actionErrorCode(err error) string {
+	if errors.Is(err, page.ErrActionDenied) {
+		return "action_denied"
+	}
+	if errors.Is(err, page.ErrActionRequiresConfirmation) {
+		return "action_requires_confirmation"
+	}
+	if errors.Is(err, snapshot.ErrStale) {
+		return "ref_stale"
+	}
+	if errors.Is(err, snapshot.ErrContextMismatch) {
+		return "ref_context_mismatch"
+	}
+	if errors.Is(err, snapshot.ErrRefNotFound) || errors.Is(err, snapshot.ErrNotFound) {
+		return "ref_not_found"
+	}
+	if errors.Is(err, cdp.ErrElementOccluded) {
+		return "element_occluded"
+	}
+	return ""
+}
+
+func writePageActionError(cmd *cobra.Command, record sessionstore.Record, selector, ref string, err error) error {
+	sid := record.SID
 	details := map[string]any{"sid": sid}
 	if selector != "" {
 		details["selector"] = selector
@@ -1211,23 +479,21 @@ func writePageActionError(cmd *cobra.Command, sid, selector, ref string, err err
 	if ref != "" {
 		details["ref"] = ref
 	}
-	if errors.Is(err, snapshot.ErrRefNotFound) || errors.Is(err, snapshot.ErrNotFound) || errors.Is(err, page.ErrRefNotFound) {
-		details["hint"] = "run `aget page snapshot -s " + sid + "` again"
-		return writeError(cmd, "ref_not_found", err.Error(), details)
+	code := actionErrorCode(err)
+	switch code {
+	case "ref_stale", "ref_not_found", "ref_context_mismatch":
+		details["hint"] = "Verify the intended target in a fresh snapshot before acting."
+		details["next_commands"] = contextCommands([]string{"aget page snapshot -s " + sid}, record)
+	case "element_occluded":
+		details["hint"] = "Inspect and dismiss the blocker before retrying. --force can dispatch a synthetic click."
+	case "action_denied":
+		details["hint"] = "Stop. The configured policy denies this action. --confirm cannot override it."
+	case "action_requires_confirmation":
+		details["hint"] = "Verify authorization for this specific action before using --confirm."
+	case "":
+		code = "page_action_failed"
 	}
-	if errors.Is(err, cdp.ErrElementOccluded) {
-		details["hint"] = "dismiss the overlay/banner first, or retry with --force to click via CDP coordinates"
-		return writeError(cmd, "element_occluded", err.Error(), details)
-	}
-	if errors.Is(err, page.ErrActionDenied) {
-		details["hint"] = "set AGET_POLICY to a file with {allow: true} for this action"
-		return writeError(cmd, "action_denied", err.Error(), details)
-	}
-	if errors.Is(err, page.ErrActionRequiresConfirmation) {
-		details["hint"] = "retry with --confirm"
-		return writeError(cmd, "action_requires_confirmation", err.Error(), details)
-	}
-	return writeError(cmd, "page_action_failed", err.Error(), details)
+	return writeError(cmd, code, err.Error(), details)
 }
 
 func countNonEmpty(values ...string) int {
@@ -1241,6 +507,9 @@ func countNonEmpty(values ...string) int {
 }
 
 func isPathUnderSafeRoots(path string, roots []string) bool {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
 	for _, root := range roots {
 		resolvedRoot, err := filepath.EvalSymlinks(root)
 		if err != nil {
@@ -1282,5 +551,5 @@ func lookupSession(cmd *cobra.Command, sid string) (sessionstore.Record, error) 
 		}
 		return sessionstore.Record{}, writeError(cmd, "session_lookup_failed", err.Error(), map[string]any{"sid": sid})
 	}
-	return record, nil
+	return contextOverrides(cmd, record), nil
 }

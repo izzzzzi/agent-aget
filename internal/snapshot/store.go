@@ -11,9 +11,11 @@ import (
 )
 
 var (
-	ErrNotFound    = errors.New("snapshot not found")
-	ErrRefNotFound = errors.New("ref not found")
-	ErrInvalidSID  = errors.New("invalid session id")
+	ErrStale           = errors.New("ref is stale; take a fresh snapshot")
+	ErrContextMismatch = errors.New("snapshot belongs to another target or frame; take a new snapshot")
+	ErrNotFound        = errors.New("snapshot not found")
+	ErrRefNotFound     = errors.New("ref not found")
+	ErrInvalidSID      = errors.New("invalid session id")
 )
 
 type Element struct {
@@ -29,11 +31,14 @@ type Element struct {
 }
 
 type Record struct {
-	SID       string    `json:"sid"`
-	URL       string    `json:"url"`
-	Title     string    `json:"title"`
-	CreatedAt time.Time `json:"created_at"`
-	Elements  []Element `json:"elements"`
+	Identities []string  `json:"identities,omitempty"`
+	SID        string    `json:"sid"`
+	TargetID   string    `json:"target_id,omitempty"`
+	FrameID    string    `json:"frame_id,omitempty"`
+	URL        string    `json:"url"`
+	Title      string    `json:"title"`
+	CreatedAt  time.Time `json:"created_at"`
+	Elements   []Element `json:"elements"`
 }
 
 type Store struct {
@@ -59,11 +64,19 @@ func (s *Store) Save(record Record) error {
 		return err
 	}
 	data = append(data, '\n')
-	path := s.path(record.SID)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	file, err := os.CreateTemp(s.dir, ".snapshot-*")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	defer os.Remove(file.Name())
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), s.path(record.SID))
 }
 
 func (s *Store) Load(sid string) (Record, error) {

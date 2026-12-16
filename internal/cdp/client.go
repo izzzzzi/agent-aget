@@ -24,9 +24,10 @@ type PageState struct {
 }
 
 type SnapshotState struct {
-	URL      string    `json:"url"`
-	Title    string    `json:"title"`
-	Elements []Element `json:"elements"`
+	Identities []string  `json:"identities,omitempty"`
+	URL        string    `json:"url"`
+	Title      string    `json:"title"`
+	Elements   []Element `json:"elements"`
 }
 
 type WaitOptions struct {
@@ -42,6 +43,7 @@ type GetOptions struct {
 }
 
 type Driver interface {
+	MatchesRef(context.Context, string, string) (bool, error)
 	Read(ctx context.Context) (PageState, error)
 	Snapshot(ctx context.Context) (SnapshotState, error)
 	Find(ctx context.Context, criteria FindCriteria) (string, error)
@@ -57,6 +59,8 @@ type Driver interface {
 	Get(ctx context.Context, options GetOptions) (string, error)
 	Is(ctx context.Context, selector, prop string) (bool, error)
 	Eval(ctx context.Context, expression string) (string, error)
+	Navigate(ctx context.Context, url string, waitReady bool) error
+	Reload(ctx context.Context, hard bool) error
 	Check(ctx context.Context, selector string) error
 	Uncheck(ctx context.Context, selector string) error
 	Hover(ctx context.Context, selector string) error

@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/network"
-	"github.com/chromedp/chromedp"
 
 	"github.com/izzzzzi/agent-aget/internal/browser"
 	"github.com/izzzzzi/agent-aget/internal/cdp"
@@ -25,6 +25,29 @@ import (
 
 var waitForOpenPage = cdp.WaitForPageURL
 
+var resolveOpenTarget = func(ctx context.Context, debugURL, pageURL string) (string, error) {
+	targets, err := cdp.ListTargets(ctx, debugURL)
+	if err != nil {
+		return "", err
+	}
+	exact := ""
+	for _, target := range targets {
+		if target.URL == pageURL {
+			if exact != "" {
+				return "", errors.New("multiple opened page targets match the requested URL")
+			}
+			exact = target.ID
+		}
+	}
+	if exact != "" {
+		return exact, nil
+	}
+	if len(targets) == 1 {
+		return targets[0].ID, nil
+	}
+	return "", errors.New("opened page target is ambiguous; open a single page before navigating")
+}
+
 var openPageReadyTimeout = 30 * time.Second
 var cdpReadyTimeout = 10 * time.Second
 
@@ -34,6 +57,12 @@ type devicePreset struct {
 	Scale     float64
 	UserAgent string
 	Touch     bool
+}
+
+// mobile reports whether the preset emulates a mobile handset/tablet rather
+// than a desktop viewport; it drives the CDP mobile flag.
+func (p devicePreset) mobile() bool {
+	return p.Touch
 }
 
 var devicePresets = map[string]devicePreset{
@@ -60,31 +89,7 @@ var devicePresets = map[string]devicePreset{
 	},
 }
 
-func deviceEmulationAction(preset devicePreset) chromedp.Action {
-	return chromedp.ActionFunc(func(ctx context.Context) error {
-		// Apply viewport with device scale factor
-		if err := chromedp.EmulateViewport(int64(preset.Width), int64(preset.Height), chromedp.EmulateScale(preset.Scale)).Do(ctx); err != nil {
-			return err
-		}
-		// Override user agent
-		if preset.UserAgent != "" {
-			if err := emulation.SetUserAgentOverride(preset.UserAgent).Do(ctx); err != nil {
-				return err
-			}
-		}
-		// Enable touch emulation
-		if preset.Touch {
-			touch := true
-			maxPoints := int64(5)
-			if err := emulation.SetTouchEmulationEnabled(touch).WithMaxTouchPoints(maxPoints).Do(ctx); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func newOpenCommand() *cobra.Command {
+func newOpenCommand(launch func(browser.LaunchOptions) (*browser.Process, error)) *cobra.Command {
 	var name string
 	var headful bool
 	var browserPath string
@@ -92,6 +97,7 @@ func newOpenCommand() *cobra.Command {
 	var profileName string
 	var deviceName string
 	var cleanMode bool
+	var proxyURL, timezone, locale, webrtcIP string
 	cmd := &cobra.Command{
 		Use:   "open URL",
 		Short: "Open a URL in a managed browser session",
@@ -103,6 +109,12 @@ func newOpenCommand() *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			url := args[0]
+			// Match page navigate: only web URLs. file:// would expose local
+			// files to page automation and javascript:/data: are never valid
+			// session entry points.
+			if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+				return writeInvalidArgs(cmd, "url must be http:// or https://")
+			}
 			resolved, err := browser.Resolve(browserPath)
 			if err != nil {
 				return writeError(cmd, "browser_not_found", err.Error(), nil)
@@ -128,8 +140,15 @@ func newOpenCommand() *cobra.Command {
 			}
 
 			// Determine user data directory: profile or session-scoped
+			var fingerprint string
+			var savedStorage *profilestore.Storage
 			userDataDir := filepath.Join(state.ProfilesDir(), sid)
 			if profileName != "" {
+				release, lockErr := lockProfileTransition(profileName)
+				if lockErr != nil {
+					return writeError(cmd, "profile_lock_failed", lockErr.Error(), nil)
+				}
+				defer release()
 				store := profilestore.NewStore(state.ProfileMetaPath())
 				if _, err := store.Get(profileName); err != nil {
 					if errors.Is(err, profilestore.ErrNotFound) {
@@ -138,17 +157,22 @@ func newOpenCommand() *cobra.Command {
 					return writeError(cmd, "profile_lookup_failed", err.Error(), map[string]any{"profile": profileName})
 				}
 
-				// Check profile not already in use
-				sessions, _ := sessionstore.NewRegistry(state.SessionsDir()).List()
-				if sessions != nil {
-					for _, s := range sessions {
-						if s.Profile == profileName {
-							return writeError(cmd, "profile_in_use", "profile is already in use by session "+s.SID, map[string]any{"profile": profileName, "sid": s.SID})
-						}
-					}
+				if err := checkProfileAvailable(cmd, profileName); err != nil {
+					return err
 				}
-
+				savedStorage, err = profilestore.LoadStorage(profileName)
+				if err != nil {
+					return writeError(cmd, "profile_storage_failed", err.Error(), map[string]any{"profile": profileName})
+				}
 				userDataDir = state.ProfileUserDataDir(profileName)
+
+				if resolved.Browser == "cloakbrowser" {
+					seed, err := store.EnsureFingerprint(profileName, browser.NewFingerprintSeed)
+					if err != nil {
+						return writeError(cmd, "profile_fingerprint_failed", err.Error(), map[string]any{"profile": profileName})
+					}
+					fingerprint = seed
+				}
 			}
 
 			// Parse cookies early so we fail fast before launching the browser.
@@ -163,8 +187,13 @@ func newOpenCommand() *cobra.Command {
 				if len(parsedCookies) == 0 {
 					return writeError(cmd, "cookie_parse_failed", "0 valid cookies parsed from input", nil)
 				}
-				cookies.ApplyDomain(parsedCookies, url)
+			} else if profileName != "" {
+				parsedCookies, err = profilestore.LoadCookies(profileName)
+				if err != nil {
+					return writeError(cmd, "profile_cookie_failed", err.Error(), map[string]any{"profile": profileName})
+				}
 			}
+			cookies.ApplyDomain(parsedCookies, url)
 
 			var windowWidth, windowHeight int
 			if device != nil {
@@ -172,15 +201,59 @@ func newOpenCommand() *cobra.Command {
 				windowHeight = device.Height
 			}
 
-			process, err := browser.Launch(browser.LaunchOptions{
+			// The CloakBrowser binary takes a literal IP in
+			// --fingerprint-webrtc-ip; resolve `auto` to the proxy exit IP the
+			// same way the upstream wrapper does (upstream js/src/geoip.ts).
+			if webrtcIP != "" {
+				resolveCtx, resolveCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				resolvedIP, err := browser.ResolveWebRTCIp(resolveCtx, webrtcIP, proxyURL)
+				resolveCancel()
+				if err != nil {
+					return writeError(cmd, "webrtc_ip_resolution_failed", err.Error(), nil)
+				}
+				webrtcIP = resolvedIP
+			}
+
+			browserLog := state.BrowserLogPath(sid)
+			registered := false
+			var process *browser.Process
+			if profileName == "" {
+				if err := os.MkdirAll(state.ProfilesDir(), 0700); err != nil {
+					return writeError(cmd, "session_create_failed", err.Error(), nil)
+				}
+				if err := os.Mkdir(userDataDir, 0700); err != nil {
+					return writeError(cmd, "session_create_failed", err.Error(), nil)
+				}
+			}
+			defer func() {
+				if registered {
+					return
+				}
+				if err := process.Stop(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+					fmt.Fprintln(cmd.ErrOrStderr(), "browser cleanup failed:", err)
+					return
+				}
+				if profileName == "" {
+					if err := os.RemoveAll(userDataDir); err != nil {
+						fmt.Fprintln(cmd.ErrOrStderr(), "session cleanup failed:", err)
+					}
+				}
+			}()
+			process, err = launch(browser.LaunchOptions{
 				BinaryPath:   resolved.Path,
 				BrowserName:  resolved.Browser,
 				URL:          url,
 				UserDataDir:  userDataDir,
 				Port:         port,
 				Headless:     !headful,
+				Fingerprint:  fingerprint,
 				WindowWidth:  windowWidth,
 				WindowHeight: windowHeight,
+				Proxy:        proxyURL,
+				Timezone:     timezone,
+				Locale:       locale,
+				WebRTCIp:     webrtcIP,
+				StderrPath:   browserLog,
 			})
 			if err != nil {
 				return writeError(cmd, "browser_launch_failed", err.Error(), nil)
@@ -190,25 +263,29 @@ func newOpenCommand() *cobra.Command {
 			readyCtx, readyCancel := context.WithTimeout(context.Background(), openPageReadyTimeout)
 			if err := waitForOpenPage(readyCtx, process.DebugURL, url); err != nil {
 				readyCancel()
-				_ = process.Stop()
-				return writeError(cmd, "browser_launch_failed", err.Error(), map[string]any{"debug_url": process.DebugURL})
+				return writeError(cmd, "browser_launch_failed", err.Error(), browserFailureDetails(process.DebugURL, browserLog))
 			}
+			targetID, err := resolveOpenTarget(readyCtx, process.DebugURL, url)
 			readyCancel()
+			if err != nil {
+				return writeError(cmd, "browser_launch_failed", "could not pin opened page: "+err.Error(), browserFailureDetails(process.DebugURL, browserLog))
+			}
 
 			// Apply device emulation (viewport scale, user-agent, touch) and reload
 			if device != nil {
-				if err := emulateDeviceAndReload(process.DebugURL, *device); err != nil {
-					_ = process.Stop()
+				if err := emulateDeviceAndReload(process.DebugURL, *device, targetID); err != nil {
 					return writeError(cmd, "device_emulation_failed", err.Error(), nil)
 				}
 			}
 
-			// If cookies provided, inject after page load and reload so the page
-			// picks up the cookies on subsequent requests.
-			if cookieInput != "" {
-				if err := injectCookiesAndReload(process.DebugURL, url, parsedCookies); err != nil {
-					_ = process.Stop()
+			if len(parsedCookies) > 0 {
+				if err := injectCookiesAndReload(process.DebugURL, url, parsedCookies, targetID); err != nil {
 					return writeError(cmd, "cookie_injection_failed", err.Error(), map[string]any{"debug_url": process.DebugURL})
+				}
+			}
+			if savedStorage != nil {
+				if err := injectProfileStorage(process.DebugURL, savedStorage, targetID); err != nil {
+					return writeError(cmd, "profile_storage_failed", err.Error(), map[string]any{"profile": profileName})
 				}
 			}
 
@@ -220,25 +297,28 @@ func newOpenCommand() *cobra.Command {
 				Profile:    profileName,
 				BrowserPID: process.PID,
 				DebugURL:   process.DebugURL,
+				TargetID:   targetID,
 				Headless:   !headful,
+				Device:     deviceName,
 				Clean:      cleanMode,
 				CreatedAt:  now,
 				UpdatedAt:  now,
 			}
 			if err := sessionstore.NewRegistry(state.SessionsDir()).Save(record); err != nil {
-				_ = process.Stop()
 				return writeError(cmd, "session_save_failed", err.Error(), map[string]any{"sid": sid})
 			}
 
+			registered = true
 			return writeJSON(cmd, map[string]any{
-				"ok":      true,
-				"sid":     sid,
-				"session": name,
-				"device":  deviceName,
-				"browser": map[string]any{"name": resolved.Browser, "path": resolved.Path, "pid": process.PID, "debug_url": process.DebugURL, "headless": !headful},
-				"page":    map[string]any{"url": url},
-				"record":  record,
-				"next_commands": map[string]string{
+				"ok":        true,
+				"sid":       sid,
+				"target_id": targetID,
+				"session":   name,
+				"device":    deviceName,
+				"browser":   map[string]any{"name": resolved.Browser, "path": resolved.Path, "pid": process.PID, "debug_url": process.DebugURL, "headless": !headful},
+				"page":      map[string]any{"url": url},
+				"record":    record,
+				"next_commands": contextCommandMap(map[string]string{
 					"snapshot":   "aget page snapshot -s " + sid,
 					"read":       "aget page read -s " + sid,
 					"click_ref":  "aget page click -s " + sid + " --ref REF",
@@ -250,7 +330,7 @@ func newOpenCommand() *cobra.Command {
 					"type":       "aget page type -s " + sid + " --selector CSS --text TEXT",
 					"screenshot": "aget page screenshot -s " + sid,
 					"close":      "aget session close -s " + sid,
-				},
+				}, record),
 			})
 		},
 	}
@@ -259,58 +339,82 @@ func newOpenCommand() *cobra.Command {
 	cmd.Flags().StringVar(&browserPath, "browser-path", "", "browser binary path")
 	cmd.Flags().StringVar(&cookieInput, "cookies", "", "cookies to inject (file path for Netscape format, or inline name=value; pairs)")
 	cmd.Flags().StringVar(&profileName, "profile", "", "persistent browser profile to use (created with aget profile create)")
-	cmd.Flags().StringVar(&deviceName, "device", "", "device preset: mobile, tablet, or desktop (default: desktop)")
+	cmd.Flags().StringVar(&deviceName, "device", "", "device preset: mobile, tablet, or desktop; omitted keeps browser defaults")
 	cmd.Flags().BoolVar(&cleanMode, "clean", false, "trim boilerplate noise (cookie banners, nav, duplicates) from page read output in the Go layer; off by default, no page mutation")
+	cmd.Flags().StringVar(&proxyURL, "proxy", "", "proxy URL for the browser, e.g. http://user:pass@host:port or socks5://host:port")
+	cmd.Flags().StringVar(&timezone, "timezone", "", "fingerprint timezone, e.g. Europe/Berlin; match it to the proxy exit IP")
+	cmd.Flags().StringVar(&locale, "locale", "", "fingerprint locale, e.g. de-DE; sets --fingerprint-locale and --lang")
+	cmd.Flags().StringVar(&webrtcIP, "webrtc-ip", "", "WebRTC ICE candidate IP override; 'auto' resolves the proxy exit IP (cloakbrowser)")
 	configureAgentHelp(cmd)
 	return cmd
 }
 
-// injectCookiesAndReload connects to the browser via CDP, injects cookies into
-// the existing page, and reloads so the page picks up the cookies. The CDP
-// connection is temporary — it's dropped after reload, but the tab stays open.
-func injectCookiesAndReload(debugURL, targetURL string, cookieParams []*network.CookieParam) error {
-	// Wait for CDP debug port to be ready
-	ctx, cancel := context.WithTimeout(context.Background(), cdpReadyTimeout)
-	defer cancel()
-	if err := waitForCDPPort(ctx, debugURL); err != nil {
-		return fmt.Errorf("browser CDP port not ready: %w", err)
+// browserFailureDetails enriches launch errors with the browser log location
+// and its tail so license-seat denials and startup crashes stay diagnosable.
+func browserFailureDetails(debugURL, logPath string) map[string]any {
+	details := map[string]any{"debug_url": debugURL, "browser_log": logPath}
+	if tail := tailFile(logPath, 2048); tail != "" {
+		details["browser_log_tail"] = tail
 	}
-
-	// Create a temporary chromedp connection. Find the existing page target
-	// that was navigated by the browser on launch, and connect to it.
-	// Discard tab-level cancel to prevent closeTarget from closing the tab.
-	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), debugURL)
-	defer allocCancel()
-	tabCtx, _ := chromedp.NewContext(allocCtx)
-
-	// Inject cookies, then reload to make the page use them
-	if err := chromedp.Run(tabCtx,
-		cookies.InjectCookiesAction(cookieParams),
-		chromedp.Navigate(targetURL),
-	); err != nil {
-		return fmt.Errorf("cdp inject/reload: %w", err)
-	}
-
-	return nil
+	return details
 }
 
-// emulateDeviceAndReload connects to the browser via CDP, applies device
-// emulation (viewport scale, user-agent, touch), and reloads the page.
-func emulateDeviceAndReload(debugURL string, preset devicePreset) error {
+// tailFile reads at most the last maxBytes of a log file. Binary and control
+// noise is trimmed so the payload stays valid readable JSON text.
+func tailFile(path string, maxBytes int64) string {
+	if path == "" {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	offset := int64(0)
+	if info.Size() > maxBytes {
+		offset = info.Size() - maxBytes
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, 0); err != nil {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimRight(strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || r >= 32 && r != 0x7f {
+			return r
+		}
+		return -1
+	}, string(data)), " \n")
+}
+
+// emulateDeviceAndReload applies device emulation (viewport scale, user-agent,
+// touch) through a direct page-target session and reloads the page so the
+// site is re-rendered and re-fetched with the emulated environment. The
+// overrides are re-applied on every later connection for the session (see
+// pageDriver), because Chrome resets them when the page-target session ends.
+func emulateDeviceAndReload(debugURL string, preset devicePreset, targetID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cdpReadyTimeout)
 	defer cancel()
 	if err := waitForCDPPort(ctx, debugURL); err != nil {
 		return fmt.Errorf("browser CDP port not ready: %w", err)
 	}
-
-	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), debugURL)
-	defer allocCancel()
-	tabCtx, _ := chromedp.NewContext(allocCtx)
-
-	if err := chromedp.Run(tabCtx, deviceEmulationAction(preset)); err != nil {
+	driver, err := cdp.NewSessionDriverForTarget(ctx, debugURL, targetID)
+	if err != nil {
 		return fmt.Errorf("cdp device emulation: %w", err)
 	}
-
+	defer driver.Close(context.Background())
+	if err := driver.ApplyDeviceEmulation(ctx, preset.Width, preset.Height, preset.Scale, preset.UserAgent, preset.Touch, preset.mobile()); err != nil {
+		return fmt.Errorf("cdp device emulation: %w", err)
+	}
+	if err := driver.Reload(ctx, false); err != nil {
+		return fmt.Errorf("reload after device emulation: %w", err)
+	}
 	return nil
 }
 

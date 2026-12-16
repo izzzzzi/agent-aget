@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +22,23 @@ func TestBuildArgsHeadless(t *testing.T) {
 	assertContains(t, args, "--user-data-dir=/tmp/profile")
 	assertContains(t, args, "--headless=new")
 	assertContains(t, args, "https://example.com")
+	assertContains(t, args, "--disable-blink-features=AutomationControlled")
+}
+
+func TestBuildArgsNeverEnablesAutomation(t *testing.T) {
+	for _, browserName := range []string{"", "cloakbrowser", "chromium"} {
+		args := buildArgs(LaunchOptions{
+			BrowserName: browserName,
+			UserDataDir: "/tmp/profile",
+			Port:        9333,
+		})
+		assertNotContains(t, args, "--enable-automation")
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "--enable-automation") {
+				t.Fatalf("browser %q: args = %v, must not contain --enable-automation", browserName, args)
+			}
+		}
+	}
 }
 
 func TestBuildArgsCloakBrowserAddsStealthDefaults(t *testing.T) {
@@ -34,10 +52,48 @@ func TestBuildArgsCloakBrowserAddsStealthDefaults(t *testing.T) {
 		PlatformName: "macos",
 	})
 
-	assertContains(t, args, "--no-sandbox")
 	assertContains(t, args, "--fingerprint=12345")
 	assertContains(t, args, "--fingerprint-platform=macos")
 	assertContains(t, args, "--headless=new")
+	assertContains(t, args, "--no-sandbox")
+	assertContains(t, args, "--start-maximized")
+}
+
+func TestBuildArgsCloakBrowserStealthOptions(t *testing.T) {
+	args := buildArgs(LaunchOptions{
+		BrowserName:  "cloakbrowser",
+		UserDataDir:  "/tmp/profile",
+		Port:         9333,
+		Headless:     false,
+		Proxy:        "http://user:pass@127.0.0.1:8080",
+		Timezone:     "Europe/Berlin",
+		Locale:       "de-DE",
+		WebRTCIp:     "auto",
+		WindowWidth:  1280,
+		WindowHeight: 720,
+	})
+
+	assertContains(t, args, "--proxy-server=http://user:pass@127.0.0.1:8080")
+	assertContains(t, args, "--fingerprint-timezone=Europe/Berlin")
+	assertContains(t, args, "--fingerprint-locale=de-DE")
+	assertContains(t, args, "--lang=de-DE")
+	assertContains(t, args, "--fingerprint-webrtc-ip=auto")
+	assertContains(t, args, "--ignore-gpu-blocklist")
+	assertContains(t, args, "--window-size=1280,720")
+	assertNotContains(t, args, "--start-maximized")
+}
+
+func TestBuildArgsHeadlessSkipsGPUBlocklistBypass(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows always gets --ignore-gpu-blocklist")
+	}
+	args := buildArgs(LaunchOptions{
+		BrowserName: "cloakbrowser",
+		UserDataDir: "/tmp/profile",
+		Port:        9333,
+		Headless:    true,
+	})
+	assertNotContains(t, args, "--ignore-gpu-blocklist")
 }
 
 func TestBuildArgsCloakBrowserDefaultsFingerprintPlatform(t *testing.T) {
@@ -114,4 +170,11 @@ func assertContainsPrefix(t *testing.T, args []string, prefix string) {
 		}
 	}
 	t.Fatalf("args = %v, want prefix %q", args, prefix)
+}
+
+func assertNotContains(t *testing.T, args []string, unwanted string) {
+	t.Helper()
+	if slices.Contains(args, unwanted) {
+		t.Fatalf("args = %v, must not contain %q", args, unwanted)
+	}
 }

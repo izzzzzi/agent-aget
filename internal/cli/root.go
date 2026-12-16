@@ -2,16 +2,22 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/izzzzzi/agent-aget/internal/agenthelp"
+	"github.com/izzzzzi/agent-aget/internal/browser"
 	"github.com/izzzzzi/agent-aget/internal/response"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 const invalidArgsHint = "run `aget --help` for agent command map or `aget prompt` for full agent instructions"
 
-func NewRootCommand() *cobra.Command {
+func NewRootCommand() *cobra.Command { return newRootCommand(browser.Launch) }
+
+func newRootCommand(launch func(browser.LaunchOptions) (*browser.Process, error)) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "aget",
 		Short:         "Browser workflow helper for LLM agents",
@@ -31,12 +37,13 @@ func NewRootCommand() *cobra.Command {
 		},
 	}
 	cmd.PersistentFlags().Bool("json", true, "emit JSON output")
+	cmd.PersistentFlags().Var(new(outputBudgetValue), "max-output", "JSON output budget in bytes (0: unlimited; minimum positive: 256)")
 	_ = cmd.PersistentFlags().MarkHidden("json")
 	configureAgentHelp(cmd)
 	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		return writeInvalidArgs(cmd, err.Error())
 	})
-	cmd.AddCommand(newVersionCommand(), newSessionCommand(), newOpenCommand(), newPageCommand(), newBatchCommand(), newDoctorCommand(), newBrowserCommand(), newProfileCommand(), newPromptCommand(), newAgentInstructionsCommand(), newInspectCommand())
+	cmd.AddCommand(newVersionCommand(), newSessionCommand(), newOpenCommand(launch), newPageCommand(), newBatchCommand(), newDoctorCommand(), newBrowserCommand(), newProfileCommand(), newPromptCommand(), newAgentInstructionsCommand(), newInspectCommand(), newTabCommand(), newFrameCommand())
 	return cmd
 }
 
@@ -52,11 +59,15 @@ func noPositionalArgs(cmd *cobra.Command, args []string) error {
 }
 
 func writeInvalidArgs(cmd *cobra.Command, message string) error {
-	return writeError(cmd, "invalid_args", message, map[string]any{"hint": invalidArgsHint})
+	hint := invalidArgsHint
+	if cmd.HasParent() {
+		hint = "run `" + cmd.CommandPath() + " --help` for usage and flags"
+	}
+	return writeError(cmd, "invalid_args", message, map[string]any{"hint": hint})
 }
 
 func writeJSON(cmd *cobra.Command, v any) error {
-	body, err := response.Marshal(v)
+	body, err := response.MarshalLimited(v, outputBudget(cmd))
 	if err != nil {
 		return err
 	}
@@ -65,7 +76,7 @@ func writeJSON(cmd *cobra.Command, v any) error {
 }
 
 func writeError(cmd *cobra.Command, code, message string, details map[string]any) error {
-	body, marshalErr := response.MarshalError(code, message, details)
+	body, marshalErr := response.MarshalLimited(response.Error{OK: false, Code: code, Message: message, Details: details}, outputBudget(cmd))
 	if marshalErr != nil {
 		return marshalErr
 	}
@@ -73,6 +84,23 @@ func writeError(cmd *cobra.Command, code, message string, details map[string]any
 		return writeErr
 	}
 	return errors.New(message)
+}
+
+type outputBudgetValue int
+
+func (v *outputBudgetValue) Set(raw string) error {
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 || (value > 0 && value < 256) {
+		return fmt.Errorf("max-output must be 0 or at least 256 bytes")
+	}
+	*v = outputBudgetValue(value)
+	return nil
+}
+func (v *outputBudgetValue) String() string { return strconv.Itoa(int(*v)) }
+func (*outputBudgetValue) Type() string     { return "int" }
+func outputBudget(cmd *cobra.Command) int {
+	value, _ := cmd.Root().PersistentFlags().GetInt("max-output")
+	return value
 }
 
 func configureAgentHelp(cmd *cobra.Command) {
@@ -118,24 +146,56 @@ func (f *agentHelpFlag) Type() string {
 
 func helpArgsValid(cmd *cobra.Command) bool {
 	// Keep this side-effect-free: cmd.Args validators write JSON errors. This
-	// mirrors help-time positional arity and must be updated for future
-	// commands that accept positionals.
-	args := cmd.Flags().Args()
-	if cmd.Name() == "open" {
-		return len(args) <= 1
-	}
-	return len(args) == 0
+	// Command usage declares the supported positionals (e.g. "delete NAME").
+	// Missing required args are allowed for help; surplus args remain errors.
+	return len(cmd.Flags().Args()) <= len(strings.Fields(cmd.Use))-1
 }
 
 func writeAgentHelp(cmd *cobra.Command) error {
-	if cmd.CommandPath() == "aget" {
-		return writeJSON(cmd, agenthelp.RootHelp())
+	payload := agenthelp.CommandHelp(agentHelpGroup(cmd), cmd.CommandPath())
+	return writeJSON(cmd, struct {
+		agenthelp.HelpPayload
+		Schema commandHelpSchema `json:"command_schema"`
+	}{payload, helpSchema(cmd)})
+}
+
+type commandHelpSchema struct {
+	Path        string     `json:"path"`
+	Use         string     `json:"use"`
+	Description string     `json:"description"`
+	Flags       []helpFlag `json:"flags"`
+	Subcommands []string   `json:"subcommands,omitempty"`
+}
+
+type helpFlag struct {
+	Name        string `json:"name"`
+	Shorthand   string `json:"shorthand,omitempty"`
+	Type        string `json:"type"`
+	Default     string `json:"default"`
+	Description string `json:"description"`
+}
+
+func helpSchema(cmd *cobra.Command) commandHelpSchema {
+	schema := commandHelpSchema{
+		Path: cmd.CommandPath(), Use: cmd.UseLine(), Description: cmd.Short,
+		Flags: []helpFlag{},
 	}
-	group := agentHelpGroup(cmd)
-	if payload, ok := agenthelp.GroupHelp(group); ok {
-		return writeJSON(cmd, payload)
+	addFlag := func(flag *pflag.Flag) {
+		if !flag.Hidden {
+			schema.Flags = append(schema.Flags, helpFlag{
+				Name: flag.Name, Shorthand: flag.Shorthand, Type: flag.Value.Type(),
+				Default: flag.DefValue, Description: flag.Usage,
+			})
+		}
 	}
-	return writeJSON(cmd, agenthelp.RootHelp())
+	cmd.LocalFlags().VisitAll(addFlag)
+	cmd.InheritedFlags().VisitAll(addFlag)
+	for _, child := range cmd.Commands() {
+		if !child.Hidden {
+			schema.Subcommands = append(schema.Subcommands, child.Name())
+		}
+	}
+	return schema
 }
 
 func agentHelpGroup(cmd *cobra.Command) string {

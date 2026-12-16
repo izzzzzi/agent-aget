@@ -12,12 +12,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.26.4"
+          go-version: "1.26.11"
 
       - name: Check formatting
         run: test -z "$(gofmt -l .)"
@@ -28,17 +28,34 @@ jobs:
       - name: Test
         run: go test ./...
 
+  platform:
+    name: Profile and capture checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.11"
+      - run: go build ./cmd/aget
+      - run: go test ./internal/cli ./internal/profile ./internal/network -run 'Test(ProfileOwnershipAndRetention|SessionGCReapsOrphanedArtifacts|ExportRecoveryAfterPartialWrite|UnsafeNamesRejectedByAllAccessors|StoreConcurrentProcesses|WriterReplayAndRecovery|CaptureDrainsAndPropagatesWriteFailure)$'
+      - run: go test ./internal/browser ./internal/cli -run 'Test(StopKillsSpawnedChildProcess|OpenPersistsProfileFingerprint|OpenCleansUpAndRecovers|ProfileCrashGCAndReopen)$'
+        if: runner.os == 'macOS'
+
   race:
     name: Race
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.26.4"
+          go-version: "1.26.11"
 
       - name: Race test
         run: go test -race ./...
@@ -48,24 +65,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.26.4"
+          go-version: "1.26.11"
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
       - name: Install GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
-          version: v2.16.0
+          version: v2.20.4
           install-only: true
 
       - name: Check GoReleaser config
@@ -74,17 +91,41 @@ jobs:
       - name: Check release artifact contract
         run: npm run release:contract
 
+  browser-smoke:
+    name: Browser E2E Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.11"
+
+      - name: Build aget
+        run: go build -o /tmp/aget ./cmd/aget
+
+      - name: Install keyless managed browser
+        run: /tmp/aget browser install
+        env:
+          CLOAKBROWSER_LICENSE_KEY: ""
+          AGET_CLOAKBROWSER_LICENSE_KEY: ""
+
+      - name: Browser smoke (open/read/close/reopen + device emulation)
+        run: bash scripts/e2e-smoke.sh /tmp/aget
+
   vulncheck:
     name: Vulnerability Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.26.4"
+          go-version: "1.26.11"
 
       - name: Govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -94,15 +135,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
       - name: Smoke test
         run: npm run smoke
+
+      - name: Check agent skill copies
+        run: npm run check:skills
 
       - name: Dry-run pack
         run: npm pack --dry-run

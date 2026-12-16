@@ -20,6 +20,16 @@ type ResolvedBinary struct {
 }
 
 var primaryManagedBrowserPath = func() (ResolvedBinary, bool) {
+	if manifest, ok := managedbrowser.ProManifest(); ok {
+		platform := managedbrowser.CurrentPlatformKey()
+		if entry, err := manifest.PlatformEntry(platform); err == nil {
+			if paths, err := managedbrowser.PathsForManifest(manifest, platform, entry); err == nil {
+				if status := managedbrowser.Status(paths); status.Installed && status.Executable {
+					return ResolvedBinary{Path: paths.Executable, Browser: manifest.BrowserName()}, true
+				}
+			}
+		}
+	}
 	return managedBrowserPathFor(managedbrowser.BundledManifest)
 }
 
@@ -46,14 +56,6 @@ func managedBrowserPathFor(loadManifest func() (managedbrowser.Manifest, error))
 	}
 	status := managedbrowser.Status(paths)
 	return ResolvedBinary{Path: paths.Executable, Browser: manifest.BrowserName()}, status.Installed && status.Executable
-}
-
-func ResolveBinary(explicit string) (string, error) {
-	resolved, err := Resolve(explicit)
-	if err != nil {
-		return "", err
-	}
-	return resolved.Path, nil
 }
 
 func Resolve(explicit string) (ResolvedBinary, error) {

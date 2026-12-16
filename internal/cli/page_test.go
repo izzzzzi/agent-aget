@@ -136,8 +136,8 @@ func TestPageClickCallsDriver(t *testing.T) {
 	if driver.clicked != "button.submit" {
 		t.Fatalf("clicked = %q", driver.clicked)
 	}
-	if driver.closed {
-		t.Fatal("driver was closed; page commands must preserve the browser target for later session commands")
+	if !driver.closed {
+		t.Fatal("driver was not closed; page commands must release the CDP connection (closing it does not affect the browser target)")
 	}
 
 	var got map[string]any
@@ -800,15 +800,15 @@ func saveTestSession(t *testing.T, sid, debugURL string) {
 
 func replaceChromeDPDriverForTest(t *testing.T, driver cdp.Driver) func() {
 	t.Helper()
-	old := newChromeDPDriver
-	newChromeDPDriver = func(ctx context.Context, debugURL string) (cdp.Driver, error) {
+	old := pageDriver
+	pageDriver = func(ctx context.Context, record sessionstore.Record) (cdp.Driver, error) {
 		if recorder, ok := driver.(*recordingDriver); ok {
-			recorder.debugURL = debugURL
+			recorder.debugURL = record.DebugURL
 		}
 		return driver, nil
 	}
 	return func() {
-		newChromeDPDriver = old
+		pageDriver = old
 	}
 }
 
@@ -822,6 +822,7 @@ func replacePageCommandTimeoutForTest(timeout time.Duration) func() {
 
 type recordingDriver struct {
 	debugURL          string
+	state             cdp.PageState
 	snapshot          cdp.SnapshotState
 	clicked           string
 	typedSelector     string
@@ -851,11 +852,12 @@ type recordingDriver struct {
 	findCriteria      cdp.FindCriteria
 	findSelector      string
 	findErr           error
+	navigatedURL      string
 	closed            bool
 }
 
 func (d *recordingDriver) Read(context.Context) (cdp.PageState, error) {
-	return cdp.PageState{}, errors.New("unexpected read")
+	return d.state, nil
 }
 
 func (d *recordingDriver) Snapshot(context.Context) (cdp.SnapshotState, error) {
@@ -981,6 +983,15 @@ func (d *recordingDriver) Close(context.Context) error {
 	return nil
 }
 
+func (d *recordingDriver) Navigate(_ context.Context, url string, _ bool) error {
+	d.navigatedURL = url
+	return nil
+}
+
+func (d *recordingDriver) Reload(_ context.Context, _ bool) error {
+	return nil
+}
+
 type blockingDriver struct {
 	readCanceled bool
 }
@@ -1086,3 +1097,15 @@ func (d *blockingDriver) AnnotatedScreenshot(context.Context, string, []cdp.Elem
 func (d *blockingDriver) Close(context.Context) error {
 	return nil
 }
+
+func (d *blockingDriver) Navigate(context.Context, string, bool) error {
+	return nil
+}
+
+func (d *blockingDriver) Reload(context.Context, bool) error {
+	return nil
+}
+
+func (*recordingDriver) MatchesRef(context.Context, string, string) (bool, error) { return true, nil }
+
+func (*blockingDriver) MatchesRef(context.Context, string, string) (bool, error) { return true, nil }

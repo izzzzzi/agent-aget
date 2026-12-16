@@ -35,6 +35,8 @@ const GROUPS = [
   ['close-session', ['session close']],
   ['cookies-profile', ['profile create', '--cookies']],
   ['untrusted-page-content', ['untrusted']],
+  ['navigate-in-session', ['page navigate']],
+  ['network-capture', ['network start']],
 ];
 
 const FORBIDDEN_UNSAFE_PATTERNS = [
@@ -98,7 +100,9 @@ for (const rel of [
   'references/read.md',
   'references/find.md',
   'references/actions.md',
+  'references/profiles.md',
   'references/session.md',
+  'references/network.md',
   'references/doctor.md',
 ]) {
   if (!skill.includes(rel)) {

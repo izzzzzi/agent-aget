@@ -24,7 +24,10 @@ type Record struct {
 	Profile    string    `json:"profile,omitempty"`
 	BrowserPID int       `json:"browser_pid"`
 	DebugURL   string    `json:"debug_url"`
+	TargetID   string    `json:"target_id,omitempty"`
+	FrameID    string    `json:"frame_id,omitempty"`
 	Headless   bool      `json:"headless"`
+	Device     string    `json:"device,omitempty"`
 	Clean      bool      `json:"clean,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
@@ -56,11 +59,19 @@ func (r *Registry) Save(record Record) error {
 	}
 	data = append(data, '\n')
 
-	path := r.path(record.SID)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	file, err := os.CreateTemp(r.dir, ".session-*")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	defer os.Remove(file.Name())
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), r.path(record.SID))
 }
 
 func (r *Registry) Get(sid string) (Record, error) {
@@ -80,10 +91,17 @@ func (r *Registry) Get(sid string) (Record, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return Record{}, err
 	}
+	if record.SID != sid {
+		return Record{}, ErrInvalidSID
+	}
 	return record, nil
 }
 
-func (r *Registry) List() ([]Record, error) {
+func (r *Registry) List() ([]Record, error) { return r.list(false) }
+
+// ListStrict refuses incomplete evidence when checking profile ownership.
+func (r *Registry) ListStrict() ([]Record, error) { return r.list(true) }
+func (r *Registry) list(strict bool) ([]Record, error) {
 	entries, err := os.ReadDir(r.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -99,13 +117,22 @@ func (r *Registry) List() ([]Record, error) {
 		}
 
 		data, err := os.ReadFile(filepath.Join(r.dir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			// Concurrent deletion (close/gc) must not break listing.
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 
 		var record Record
-		if err := json.Unmarshal(data, &record); err != nil {
-			return nil, err
+		if err := json.Unmarshal(data, &record); err != nil || !ids.ValidSessionID(record.SID) || entry.Name() != record.SID+".json" {
+			if strict {
+				return nil, errors.New("invalid session record: " + entry.Name())
+			}
+			// A single corrupt file must not break listing/gc/inspect for
+			// every other session.
+			continue
 		}
 		records = append(records, record)
 	}

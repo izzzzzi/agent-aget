@@ -32,10 +32,6 @@ func CacheRoot() (string, error) {
 	return root, nil
 }
 
-func Paths(version, platform string, entry Platform) (InstallPaths, error) {
-	return paths("chrome-for-testing", version, platform, entry)
-}
-
 func PathsForManifest(manifest Manifest, platform string, entry Platform) (InstallPaths, error) {
 	return paths(manifest.BrowserName(), manifest.PlatformVersion(entry), platform, entry)
 }

@@ -8,42 +8,42 @@ import (
 	"testing"
 )
 
-func TestResolveBinaryUsesExplicitPath(t *testing.T) {
+func TestResolveUsesExplicitPath(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "cloak-browser")
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := ResolveBinary(exe)
+	got, err := Resolve(exe)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != exe {
-		t.Fatalf("ResolveBinary() = %q, want %q", got, exe)
+	if got.Path != exe {
+		t.Fatalf("Resolve() = %q, want %q", got, exe)
 	}
 }
 
-func TestResolveBinaryRejectsMissingExplicitPath(t *testing.T) {
+func TestResolveRejectsMissingExplicitPath(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 
-	_, err := ResolveBinary(missing)
+	_, err := Resolve(missing)
 	if err == nil {
 		t.Fatal("expected error")
 	}
 	assertActionableBrowserPathError(t, err)
 }
 
-func TestResolveBinaryRejectsMissingEnvPath(t *testing.T) {
+func TestResolveRejectsMissingEnvPath(t *testing.T) {
 	t.Setenv("AGET_BROWSER_PATH", filepath.Join(t.TempDir(), "missing"))
 
-	_, err := ResolveBinary("")
+	_, err := Resolve("")
 	if err == nil {
 		t.Fatal("expected error")
 	}
 	assertActionableBrowserPathError(t, err)
 }
 
-func TestResolveBinaryRejectsNonExecutableExplicitPath(t *testing.T) {
+func TestResolveRejectsNonExecutableExplicitPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("executable bits are not meaningful on windows")
 	}
@@ -53,14 +53,14 @@ func TestResolveBinaryRejectsNonExecutableExplicitPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := ResolveBinary(path)
+	_, err := Resolve(path)
 	if err == nil {
 		t.Fatal("expected error")
 	}
 	assertExecutableError(t, err)
 }
 
-func TestResolveBinaryRejectsNonExecutableEnvPath(t *testing.T) {
+func TestResolveRejectsNonExecutableEnvPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("executable bits are not meaningful on windows")
 	}
@@ -71,14 +71,14 @@ func TestResolveBinaryRejectsNonExecutableEnvPath(t *testing.T) {
 	}
 	t.Setenv("AGET_BROWSER_PATH", path)
 
-	_, err := ResolveBinary("")
+	_, err := Resolve("")
 	if err == nil {
 		t.Fatal("expected error")
 	}
 	assertExecutableError(t, err)
 }
 
-func TestResolveBinaryUsesManagedBrowserBeforeSystemCandidates(t *testing.T) {
+func TestResolveUsesManagedBrowserBeforeSystemCandidates(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mode executable checks differ on windows")
 	}
@@ -100,16 +100,16 @@ func TestResolveBinaryUsesManagedBrowserBeforeSystemCandidates(t *testing.T) {
 	}
 	defer func() { managedBrowserPath = old }()
 
-	got, err := ResolveBinary("")
+	got, err := Resolve("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != managed {
-		t.Fatalf("ResolveBinary() = %q, want managed browser %q", got, managed)
+	if got.Path != managed {
+		t.Fatalf("Resolve() = %q, want managed browser %q", got, managed)
 	}
 }
 
-func TestResolveBinaryUsesCloakManagedBrowserBeforeChromeFallback(t *testing.T) {
+func TestResolveUsesCloakManagedBrowserBeforeChromeFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mode executable checks differ on windows")
 	}
@@ -136,12 +136,12 @@ func TestResolveBinaryUsesCloakManagedBrowserBeforeChromeFallback(t *testing.T) 
 		fallbackManagedBrowserPath = oldFallback
 	}()
 
-	got, err := ResolveBinary("")
+	got, err := Resolve("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != cloak {
-		t.Fatalf("ResolveBinary() = %q, want CloakBrowser %q", got, cloak)
+	if got.Path != cloak {
+		t.Fatalf("Resolve() = %q, want CloakBrowser %q", got, cloak)
 	}
 }
 

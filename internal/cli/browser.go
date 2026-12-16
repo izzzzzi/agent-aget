@@ -99,6 +99,9 @@ func currentManagedBrowser() (managedbrowser.Manifest, string, managedbrowser.Pl
 	if err != nil {
 		return managedbrowser.Manifest{}, "", managedbrowser.Platform{}, managedbrowser.InstallPaths{}, err
 	}
+	if pro, ok := managedbrowser.ProManifest(); ok {
+		manifest = pro
+	}
 	platform := managedbrowser.CurrentPlatformKey()
 	entry, err := manifest.PlatformEntry(platform)
 	if err != nil {

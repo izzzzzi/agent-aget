@@ -3,15 +3,64 @@ package page
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/izzzzzi/agent-aget/internal/cdp"
+	"github.com/izzzzzi/agent-aget/internal/policy"
 	"github.com/izzzzzi/agent-aget/internal/snapshot"
 )
+
+func TestClickTargetsEnforcePolicy(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, rule string
+			confirmed  bool
+			want       error
+		}{
+			{"deny", `{"action":"click"}`, false, ErrActionDenied},
+			{"deny confirmed", `{"action":"click"}`, true, ErrActionDenied},
+			{"requires confirmation", `{"action":"click","require_confirm":true}`, false, ErrActionRequiresConfirmation},
+			{"confirmed", `{"action":"click","require_confirm":true}`, true, nil},
+			{"allowed", `{"action":"click","allow":true}`, false, nil},
+		} {
+			t.Run(fmt.Sprintf("force=%v/%s", force, tc.name), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "policy.json")
+				if err := os.WriteFile(path, []byte(`{"rules":[`+tc.rule+`]}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				p, err := policy.Load(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				driver := &fakeDriver{state: cdp.PageState{URL: "https://example.com"}}
+				svc := NewService(driver).WithPolicy(p).WithConfirmed(tc.confirmed)
+				target := ActionTarget{Selector: "#submit"}
+				if force {
+					err = svc.ClickForceTarget(context.Background(), target)
+				} else {
+					err = svc.ClickTarget(context.Background(), target)
+				}
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("error = %v, want %v", err, tc.want)
+				}
+				if tc.want != nil && driver.clicked != "" {
+					t.Fatal("denied click reached browser")
+				}
+				if tc.want == nil && driver.clicked != "#submit" {
+					t.Fatal("allowed click did not reach target")
+				}
+			})
+		}
+	}
+}
 
 type fakeDriver struct {
 	state          cdp.PageState
 	snapshot       cdp.SnapshotState
+	readCalls      int
 	clicked        string
 	typedSelector  string
 	typedText      string
@@ -31,6 +80,7 @@ type fakeDriver struct {
 }
 
 func (f *fakeDriver) Read(ctx context.Context) (cdp.PageState, error) {
+	f.readCalls++
 	return f.state, nil
 }
 
@@ -88,7 +138,13 @@ func (f *fakeDriver) Wait(ctx context.Context, options cdp.WaitOptions) error {
 
 func (f *fakeDriver) Get(ctx context.Context, options cdp.GetOptions) (string, error) {
 	f.getOptions = options
-	return f.getResult, nil
+	if f.getResult != "" {
+		return f.getResult, nil
+	}
+	if options.Kind == "url" {
+		return f.state.URL, nil
+	}
+	return "", nil
 }
 
 func (f *fakeDriver) Select(ctx context.Context, selector, value string) error { return nil }
@@ -106,6 +162,10 @@ func (f *fakeDriver) Hover(ctx context.Context, selector string) error { return 
 func (f *fakeDriver) Focus(ctx context.Context, selector string) error { return nil }
 
 func (f *fakeDriver) Upload(ctx context.Context, selector string, files []string) error { return nil }
+
+func (f *fakeDriver) Navigate(ctx context.Context, url string, waitReady bool) error { return nil }
+
+func (f *fakeDriver) Reload(ctx context.Context, hard bool) error { return nil }
 
 func (f *fakeDriver) DialogAccept(ctx context.Context, promptText string) error { return nil }
 
@@ -223,15 +283,14 @@ func (f *fakeResolver) Load(sid string) (snapshot.Record, error) {
 	if f.prevErr != nil {
 		return snapshot.Record{}, f.prevErr
 	}
-	return f.prev, nil
-}
-
-func (f *fakeResolver) Resolve(sid, ref string) (snapshot.Element, error) {
-	element, ok := f.elements[ref]
-	if !ok {
-		return snapshot.Element{}, snapshot.ErrRefNotFound
+	record := f.prev
+	if record.Elements == nil {
+		for ref, element := range f.elements {
+			element.Ref = ref
+			record.Elements = append(record.Elements, element)
+		}
 	}
-	return element, nil
+	return record, nil
 }
 
 func TestSnapshotAssignsRefsAndNextCommands(t *testing.T) {
@@ -431,3 +490,161 @@ func TestGetTextRequiresTarget(t *testing.T) {
 		t.Fatalf("err = %v, want ErrTargetRequired", err)
 	}
 }
+
+func TestSnapshotFirstAndContextResetDelta(t *testing.T) {
+	driver := &fakeDriver{snapshot: cdp.SnapshotState{Elements: []cdp.Element{{Kind: "button", Selector: "#a", Text: "A"}}}}
+	for _, previous := range []snapshot.Record{{}, {TargetID: "old", FrameID: "frame", Elements: []snapshot.Element{{Kind: "button", Selector: "#old"}}}, {TargetID: "new", FrameID: "other", Elements: []snapshot.Element{{Kind: "button", Selector: "#old"}}}} {
+		resolver := &fakeResolver{prev: previous}
+		service := NewServiceWithRefs(driver, resolver).WithContext("new", "frame")
+		got, err := service.Snapshot(context.Background(), SnapshotOptions{SID: "abc12345", Diff: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Diff == nil || len(got.Diff.Added) != 1 || len(got.Diff.Removed) != 0 {
+			t.Fatalf("baseline delta: %#v", got.Diff)
+		}
+		if len(got.Elements) != 1 || resolver.saved.TargetID != "new" || resolver.saved.FrameID != "frame" {
+			t.Fatalf("full contextual record: %#v", resolver.saved)
+		}
+	}
+}
+
+func TestRefsCannotCrossTargetOrFrame(t *testing.T) {
+	for _, previous := range []snapshot.Record{{TargetID: "other", FrameID: "frame"}, {TargetID: "tab", FrameID: "other"}} {
+		driver := &fakeDriver{}
+		resolver := &fakeResolver{prev: previous, elements: map[string]snapshot.Element{"@e1": {Selector: "#a"}}}
+		service := NewServiceWithRefs(driver, resolver).WithContext("tab", "frame")
+		if err := service.ClickTarget(context.Background(), ActionTarget{SID: "abc12345", Ref: "@e1"}); !errors.Is(err, snapshot.ErrContextMismatch) {
+			t.Fatalf("stale context accepted: %v", err)
+		}
+	}
+}
+
+func TestSnapshotEmptyFirstDeltaWithoutStore(t *testing.T) {
+	got, err := NewService(&fakeDriver{}).Snapshot(context.Background(), SnapshotOptions{SID: "abc12345", Diff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Diff == nil || got.Diff.Added == nil || got.Diff.Removed == nil || got.Diff.Changed == nil {
+		t.Fatalf("empty baseline must serialize arrays: %#v", got.Diff)
+	}
+}
+
+func TestRefUsesSameRecordAsContextValidation(t *testing.T) {
+	driver := &fakeDriver{}
+	resolver := &fakeResolver{prev: snapshot.Record{Elements: []snapshot.Element{{Ref: "@e1", Selector: "#validated"}}}, elements: map[string]snapshot.Element{"@e1": {Ref: "@e1", Selector: "#new-context"}}}
+	if err := NewServiceWithRefs(driver, resolver).ClickTarget(context.Background(), ActionTarget{SID: "abc12345", Ref: "@e1"}); err != nil {
+		t.Fatal(err)
+	}
+	if driver.clicked != "#validated" {
+		t.Fatalf("ref resolved from a different record: %s", driver.clicked)
+	}
+}
+
+func writePolicyFile(t *testing.T, rules string) *policy.Policy {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(path, []byte(`{"rules":[`+rules+`]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := policy.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestCheckPolicyNeverCallsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rule    string
+		wantGet bool
+	}{
+		{"no url pattern", `{"action":"click","allow":true}`, false},
+		{"with url pattern", `{"action":"click","url_pattern":"example.com","allow":true}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &fakeDriver{state: cdp.PageState{URL: "https://example.com"}}
+			svc := NewService(driver).WithPolicy(writePolicyFile(t, tc.rule))
+			if err := svc.ClickTarget(context.Background(), ActionTarget{Selector: "#go"}); err != nil {
+				t.Fatal(err)
+			}
+			if driver.readCalls != 0 {
+				t.Fatalf("Read called %d times; policy checks must use Get(url)", driver.readCalls)
+			}
+			gotGet := driver.getOptions.Kind == "url"
+			if gotGet != tc.wantGet {
+				t.Fatalf("Get(url) called = %v, want %v", gotGet, tc.wantGet)
+			}
+		})
+	}
+}
+
+func TestNavigateEvaluatesURLPatternAgainstDestination(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		dest    string
+		want    error
+	}{
+		{"matching destination denied", "evil.com", "https://evil.com/page", ErrActionDenied},
+		{"non-matching destination allowed", "evil.com", "https://good.com/page", nil},
+		{"current url irrelevant", "example.com", "https://other.com/page", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := `{"action":"navigate","url_pattern":"` + tc.pattern + `"}`
+			if tc.want == nil {
+				rule = `{"action":"navigate","url_pattern":"` + tc.pattern + `"},{"action":"navigate","allow":true}`
+			}
+			driver := &fakeDriver{state: cdp.PageState{URL: "https://example.com"}}
+			svc := NewService(driver).WithPolicy(writePolicyFile(t, rule))
+			err := svc.Navigate(context.Background(), tc.dest, true)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			if driver.readCalls != 0 {
+				t.Fatal("navigate policy check must not read the page")
+			}
+		})
+	}
+}
+
+func TestTypeEnforcesPolicy(t *testing.T) {
+	driver := &fakeDriver{state: cdp.PageState{URL: "https://example.com"}}
+	svc := NewService(driver).WithPolicy(writePolicyFile(t, `{"action":"type"}`))
+	if err := svc.Type(context.Background(), "#field", "text"); !errors.Is(err, ErrActionDenied) {
+		t.Fatalf("err = %v, want ErrActionDenied", err)
+	}
+	if driver.typedSelector != "" {
+		t.Fatal("denied type reached browser")
+	}
+
+	allowed := NewService(driver).WithPolicy(writePolicyFile(t, `{"action":"type","allow":true}`))
+	if err := allowed.Type(context.Background(), "#field", "text"); err != nil {
+		t.Fatal(err)
+	}
+	if driver.typedSelector != "#field" || driver.typedText != "text" {
+		t.Fatalf("typed = %q/%q", driver.typedSelector, driver.typedText)
+	}
+}
+
+func TestCloseClosesUnderlyingDriver(t *testing.T) {
+	driver := &fakeDriver{}
+	svc := NewService(driver)
+	if err := svc.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !driver.closed {
+		t.Fatal("driver was not closed")
+	}
+
+	var nilSvc *Service
+	if err := nilSvc.Close(context.Background()); err != nil {
+		t.Fatalf("nil service close = %v, want nil", err)
+	}
+	if err := (&Service{}).Close(context.Background()); err != nil {
+		t.Fatalf("nil driver close = %v, want nil", err)
+	}
+}
+
+func (*fakeDriver) MatchesRef(context.Context, string, string) (bool, error) { return true, nil }

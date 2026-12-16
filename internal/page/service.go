@@ -3,6 +3,9 @@ package page
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +22,6 @@ var (
 
 type RefResolver interface {
 	Save(record snapshot.Record) error
-	Resolve(sid, ref string) (snapshot.Element, error)
 	Load(sid string) (snapshot.Record, error)
 }
 
@@ -28,6 +30,8 @@ type Service struct {
 	resolver  RefResolver
 	policy    *policy.Policy
 	confirmed bool
+	targetID  string
+	frameID   string
 }
 
 type ReadOptions struct {
@@ -49,11 +53,13 @@ type ReadResult struct {
 }
 
 type SnapshotOptions struct {
-	SID  string
-	Diff bool
+	NoLinks bool
+	SID     string
+	Diff    bool
 }
 
 type SnapshotResult struct {
+	OmittedLinks int                  `json:"omitted_links,omitempty"`
 	OK           bool                 `json:"ok"`
 	SID          string               `json:"sid"`
 	URL          string               `json:"url"`
@@ -108,6 +114,12 @@ func NewServiceWithRefs(driver cdp.Driver, resolver RefResolver) *Service {
 	return &Service{driver: driver, resolver: resolver}
 }
 
+// WithContext binds saved snapshots and ref actions to a target and frame.
+func (s *Service) WithContext(targetID, frameID string) *Service {
+	s.targetID, s.frameID = targetID, frameID
+	return s
+}
+
 // WithPolicy attaches an action policy to the service.
 func (s *Service) WithPolicy(p *policy.Policy) *Service {
 	s.policy = p
@@ -121,15 +133,39 @@ func (s *Service) WithConfirmed(confirmed bool) *Service {
 	return s
 }
 
-// checkPolicy evaluates the action against the policy.
-func (s *Service) checkPolicy(ctx context.Context, action string) error {
+// WithConfirmedCopy returns a shallow copy of the service with the given
+// confirmation state, leaving the receiver unchanged. Batch steps use it so
+// a per-step confirm does not leak into subsequent steps.
+func (s *Service) WithConfirmedCopy(confirmed bool) *Service {
+	clone := *s
+	clone.confirmed = confirmed
+	return &clone
+}
+
+// Close releases the underlying driver connection. A nil service or driver
+// is a no-op.
+func (s *Service) Close(ctx context.Context) error {
+	if s == nil || s.driver == nil {
+		return nil
+	}
+	return s.driver.Close(ctx)
+}
+
+// checkPolicy evaluates the action against the policy. targetURL is the URL
+// the action applies to when known (for example the navigate destination);
+// otherwise the current page URL is fetched lazily, and only when the policy
+// has URL-pattern rules.
+func (s *Service) checkPolicy(ctx context.Context, action, targetURL string) error {
 	if s.policy == nil || !s.policy.IsLoaded() {
 		return nil
 	}
-	// Fetch current URL for URL-pattern rules.
-	url := ""
-	if ps, err := s.driver.Read(ctx); err == nil {
-		url = ps.URL
+	url := targetURL
+	if url == "" && s.policy.HasURLPatterns() {
+		current, err := s.driver.Get(ctx, cdp.GetOptions{Kind: "url"})
+		if err != nil {
+			return fmt.Errorf("policy url check: %w", err)
+		}
+		url = current
 	}
 	r := s.policy.CheckWithConfirm(action, url, s.confirmed)
 	switch r {
@@ -192,26 +228,42 @@ func (s *Service) Snapshot(ctx context.Context, options SnapshotOptions) (Snapsh
 	current := snapshotElements(elements)
 
 	var diff *snapshot.DiffResult
+	var baseline []snapshot.Element
 	if s.resolver != nil {
 		if options.Diff {
-			// Load the prior snapshot before Save overwrites it.
-			if prev, err := s.resolver.Load(options.SID); err == nil {
-				d := snapshot.Diff(prev.Elements, current)
-				diff = &d
+			prev, loadErr := s.resolver.Load(options.SID)
+			if loadErr != nil && !errors.Is(loadErr, snapshot.ErrNotFound) {
+				return SnapshotResult{}, loadErr
+			}
+			if loadErr == nil && prev.TargetID == s.targetID && prev.FrameID == s.frameID {
+				baseline = prev.Elements
 			}
 		}
 		if err := s.resolver.Save(snapshot.Record{
-			SID:       options.SID,
-			URL:       state.URL,
-			Title:     state.Title,
-			CreatedAt: time.Now().UTC(),
-			Elements:  current,
+			SID:        options.SID,
+			TargetID:   s.targetID,
+			FrameID:    s.frameID,
+			URL:        state.URL,
+			Title:      state.Title,
+			CreatedAt:  time.Now().UTC(),
+			Elements:   current,
+			Identities: state.Identities,
 		}); err != nil {
 			return SnapshotResult{}, err
 		}
 	}
+	if options.Diff {
+		d := snapshot.Diff(baseline, current)
+		diff = &d
+	}
 
+	// Filter only the response. Keep the saved refs and diff baseline complete.
+	total := len(elements)
+	if options.NoLinks {
+		elements = slices.DeleteFunc(elements, func(e cdp.Element) bool { return e.Kind == "link" || e.Kind == "a" })
+	}
 	return SnapshotResult{
+		OmittedLinks: total - len(elements),
 		OK:           true,
 		SID:          options.SID,
 		URL:          state.URL,
@@ -228,14 +280,17 @@ func (s *Service) Find(ctx context.Context, criteria cdp.FindCriteria) (string, 
 }
 
 func (s *Service) Click(ctx context.Context, selector string) error {
-	if err := s.checkPolicy(ctx, "click"); err != nil {
+	if err := s.checkPolicy(ctx, "click", ""); err != nil {
 		return err
 	}
 	return s.driver.Click(ctx, selector)
 }
 
 func (s *Service) ClickTarget(ctx context.Context, target ActionTarget) error {
-	selector, err := s.resolveTarget(target)
+	if err := s.checkPolicy(ctx, "click", ""); err != nil {
+		return err
+	}
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -243,7 +298,10 @@ func (s *Service) ClickTarget(ctx context.Context, target ActionTarget) error {
 }
 
 func (s *Service) ClickForceTarget(ctx context.Context, target ActionTarget) error {
-	selector, err := s.resolveTarget(target)
+	if err := s.checkPolicy(ctx, "click", ""); err != nil {
+		return err
+	}
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -251,7 +309,7 @@ func (s *Service) ClickForceTarget(ctx context.Context, target ActionTarget) err
 }
 
 func (s *Service) WaitAppearTarget(ctx context.Context, target ActionTarget) error {
-	selector, err := s.resolveTarget(target)
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -259,14 +317,17 @@ func (s *Service) WaitAppearTarget(ctx context.Context, target ActionTarget) err
 }
 
 func (s *Service) Type(ctx context.Context, selector, text string) error {
+	if err := s.checkPolicy(ctx, "type", ""); err != nil {
+		return err
+	}
 	return s.driver.Type(ctx, selector, text)
 }
 
 func (s *Service) TypeTarget(ctx context.Context, target ActionTarget, text string) error {
-	if err := s.checkPolicy(ctx, "type"); err != nil {
+	if err := s.checkPolicy(ctx, "type", ""); err != nil {
 		return err
 	}
-	selector, err := s.resolveTarget(target)
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -274,10 +335,10 @@ func (s *Service) TypeTarget(ctx context.Context, target ActionTarget, text stri
 }
 
 func (s *Service) Fill(ctx context.Context, options FillOptions) error {
-	if err := s.checkPolicy(ctx, "fill"); err != nil {
+	if err := s.checkPolicy(ctx, "fill", ""); err != nil {
 		return err
 	}
-	selector, err := s.resolveTarget(options.Target)
+	selector, err := s.ResolveTarget(ctx, options.Target)
 	if err != nil {
 		return err
 	}
@@ -285,7 +346,10 @@ func (s *Service) Fill(ctx context.Context, options FillOptions) error {
 }
 
 func (s *Service) Select(ctx context.Context, target ActionTarget, value string) error {
-	selector, err := s.resolveTarget(target)
+	if err := s.checkPolicy(ctx, "select", ""); err != nil {
+		return err
+	}
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -293,7 +357,7 @@ func (s *Service) Select(ctx context.Context, target ActionTarget, value string)
 }
 
 func (s *Service) Is(ctx context.Context, target ActionTarget, prop string) (bool, error) {
-	selector, err := s.resolveTarget(target)
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return false, err
 	}
@@ -301,14 +365,17 @@ func (s *Service) Is(ctx context.Context, target ActionTarget, prop string) (boo
 }
 
 func (s *Service) Eval(ctx context.Context, expression string) (string, error) {
-	if err := s.checkPolicy(ctx, "js"); err != nil {
+	if err := s.checkPolicy(ctx, "js", ""); err != nil {
 		return "", err
 	}
 	return s.driver.Eval(ctx, expression)
 }
 
 func (s *Service) Check(ctx context.Context, target ActionTarget) error {
-	selector, err := s.resolveTarget(target)
+	if err := s.checkPolicy(ctx, "check", ""); err != nil {
+		return err
+	}
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -316,7 +383,10 @@ func (s *Service) Check(ctx context.Context, target ActionTarget) error {
 }
 
 func (s *Service) Uncheck(ctx context.Context, target ActionTarget) error {
-	selector, err := s.resolveTarget(target)
+	if err := s.checkPolicy(ctx, "uncheck", ""); err != nil {
+		return err
+	}
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -324,7 +394,7 @@ func (s *Service) Uncheck(ctx context.Context, target ActionTarget) error {
 }
 
 func (s *Service) Hover(ctx context.Context, target ActionTarget) error {
-	selector, err := s.resolveTarget(target)
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -332,7 +402,7 @@ func (s *Service) Hover(ctx context.Context, target ActionTarget) error {
 }
 
 func (s *Service) Focus(ctx context.Context, target ActionTarget) error {
-	selector, err := s.resolveTarget(target)
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -340,7 +410,10 @@ func (s *Service) Focus(ctx context.Context, target ActionTarget) error {
 }
 
 func (s *Service) Upload(ctx context.Context, target ActionTarget, files []string) error {
-	selector, err := s.resolveTarget(target)
+	if err := s.checkPolicy(ctx, "upload", ""); err != nil {
+		return err
+	}
+	selector, err := s.ResolveTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -356,11 +429,28 @@ func (s *Service) DialogDismiss(ctx context.Context) error {
 }
 
 func (s *Service) Press(ctx context.Context, options PressOptions) error {
+	if err := s.checkPolicy(ctx, "press", ""); err != nil {
+		return err
+	}
 	return s.driver.Press(ctx, options.Key)
 }
 
+func (s *Service) Navigate(ctx context.Context, url string, waitReady bool) error {
+	if err := s.checkPolicy(ctx, "navigate", url); err != nil {
+		return err
+	}
+	return s.driver.Navigate(ctx, url, waitReady)
+}
+
+func (s *Service) Reload(ctx context.Context, hard bool) error {
+	if err := s.checkPolicy(ctx, "reload", ""); err != nil {
+		return err
+	}
+	return s.driver.Reload(ctx, hard)
+}
+
 func (s *Service) Wait(ctx context.Context, options WaitOptions) error {
-	selector, err := s.resolveOptionalTarget(options.Target)
+	selector, err := s.resolveOptionalTarget(ctx, options.Target)
 	if err != nil {
 		return err
 	}
@@ -377,7 +467,7 @@ func (s *Service) Scroll(ctx context.Context, options ScrollOptions) error {
 }
 
 func (s *Service) Get(ctx context.Context, options GetOptions) (string, error) {
-	selector, err := s.getSelector(options)
+	selector, err := s.getSelector(ctx, options)
 	if err != nil {
 		return "", err
 	}
@@ -394,14 +484,14 @@ func (s *Service) ScreenshotAnnotated(ctx context.Context, path string, elements
 	return s.driver.AnnotatedScreenshot(ctx, path, elements)
 }
 
-func (s *Service) getSelector(options GetOptions) (string, error) {
+func (s *Service) getSelector(ctx context.Context, options GetOptions) (string, error) {
 	switch options.Kind {
 	case "url", "title":
 		return "", nil
 	case "text", "html", "value":
-		return s.resolveTarget(options.Target)
+		return s.ResolveTarget(ctx, options.Target)
 	default:
-		selector, err := s.resolveOptionalTarget(options.Target)
+		selector, err := s.resolveOptionalTarget(ctx, options.Target)
 		if err != nil {
 			return "", err
 		}
@@ -409,8 +499,8 @@ func (s *Service) getSelector(options GetOptions) (string, error) {
 	}
 }
 
-func (s *Service) resolveTarget(target ActionTarget) (string, error) {
-	selector, err := s.resolveOptionalTarget(target)
+func (s *Service) ResolveTarget(ctx context.Context, target ActionTarget) (string, error) {
+	selector, err := s.resolveOptionalTarget(ctx, target)
 	if err != nil {
 		return "", err
 	}
@@ -420,7 +510,7 @@ func (s *Service) resolveTarget(target ActionTarget) (string, error) {
 	return selector, nil
 }
 
-func (s *Service) resolveOptionalTarget(target ActionTarget) (string, error) {
+func (s *Service) resolveOptionalTarget(ctx context.Context, target ActionTarget) (string, error) {
 	if target.Selector != "" {
 		return target.Selector, nil
 	}
@@ -430,11 +520,30 @@ func (s *Service) resolveOptionalTarget(target ActionTarget) (string, error) {
 	if s.resolver == nil {
 		return "", ErrRefNotFound
 	}
-	element, err := s.resolver.Resolve(target.SID, target.Ref)
-	if err != nil {
-		return "", err
+	record, loadErr := s.resolver.Load(target.SID)
+	if loadErr != nil {
+		return "", loadErr
 	}
-	return element.Selector, nil
+	if record.TargetID != s.targetID || record.FrameID != s.frameID {
+		return "", snapshot.ErrContextMismatch
+	}
+	for i, element := range record.Elements {
+		if element.Ref == target.Ref {
+			var id string
+			if i < len(record.Identities) {
+				id = record.Identities[i]
+			}
+			valid, err := s.driver.MatchesRef(ctx, element.Selector, id)
+			if err != nil {
+				return "", err
+			}
+			if !valid {
+				return "", snapshot.ErrStale
+			}
+			return element.Selector, nil
+		}
+	}
+	return "", ErrRefNotFound
 }
 
 func compactLines(text string) []string {
@@ -457,10 +566,10 @@ func assignRefs(elements []cdp.Element) []cdp.Element {
 	for _, element := range elements {
 		if isInputKind(element.Kind) {
 			inputCount++
-			element.Ref = "@i" + intString(inputCount)
+			element.Ref = "@i" + strconv.Itoa(inputCount)
 		} else {
 			elementCount++
-			element.Ref = "@e" + intString(elementCount)
+			element.Ref = "@e" + strconv.Itoa(elementCount)
 		}
 		out = append(out, element)
 	}
@@ -499,32 +608,33 @@ func nextCommands(sid string, elements []cdp.Element) []string {
 		"aget page get -s " + sid + " url",
 		"aget page get -s " + sid + " title",
 	}
+	// One example per action keeps long lists from crowding out the refs.
+	seen := map[string]bool{}
 	for _, element := range elements {
-		switch {
-		case element.Kind == "select":
-			commands = append(commands, "aget page select -s "+sid+" --ref "+element.Ref+" --value VALUE")
-		case element.Kind == "input" && (element.Type == "checkbox" || element.Type == "radio"):
-			commands = append(commands, "aget page check -s "+sid+" --ref "+element.Ref)
-		case isInputKind(element.Kind):
-			commands = append(commands, "aget page fill -s "+sid+" --ref "+element.Ref+" --text TEXT")
-		default:
-			commands = append(commands, "aget page click -s "+sid+" --ref "+element.Ref)
+		if !element.Visible || !element.Enabled || element.Selector == "" {
+			continue
+		}
+		action, suffix := "click", ""
+		switch element.Kind {
+		case "select":
+			action, suffix = "select", " --value VALUE"
+		case "input", "textarea":
+			switch strings.ToLower(element.Type) {
+			case "checkbox", "radio":
+				action = "check"
+			case "file":
+				action, suffix = "upload", " --file PATH"
+			case "button", "submit", "reset", "image":
+			case "hidden":
+				continue
+			default:
+				action, suffix = "fill", " --text TEXT"
+			}
+		}
+		if !seen[action] {
+			seen[action] = true
+			commands = append(commands, "aget page "+action+" -s "+sid+" --ref "+element.Ref+suffix)
 		}
 	}
 	return commands
-}
-
-func intString(value int) string {
-	const digits = "0123456789"
-	if value == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for value > 0 {
-		i--
-		buf[i] = digits[value%10]
-		value /= 10
-	}
-	return string(buf[i:])
 }

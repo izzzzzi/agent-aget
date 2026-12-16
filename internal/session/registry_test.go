@@ -57,6 +57,28 @@ func TestRegistrySaveGetListDelete(t *testing.T) {
 	}
 }
 
+func TestRegistrySaveDoesNotFollowExistingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte("unchanged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "abc12345.json")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := NewRegistry(dir).Save(Record{SID: "abc12345", TargetID: "selected"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "unchanged" {
+		t.Fatal("saving session followed a symlink outside registry")
+	}
+}
+
 func TestRegistryRejectsInvalidSIDs(t *testing.T) {
 	registry := NewRegistry(filepath.Join(t.TempDir(), "sessions"))
 	invalidSIDs := []string{
@@ -128,5 +150,31 @@ func TestRegistrySaveTightensExistingPermissions(t *testing.T) {
 	}
 	if got, want := fileInfo.Mode().Perm(), os.FileMode(0o600); got != want {
 		t.Fatalf("file mode = %v, want %v", got, want)
+	}
+}
+
+func TestRegistryListSkipsCorruptFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	registry := NewRegistry(dir)
+	record := Record{
+		SID:        "abc12345",
+		URL:        "https://example.com",
+		BrowserPID: 123,
+		CreatedAt:  time.Unix(10, 0).UTC(),
+		UpdatedAt:  time.Unix(20, 0).UTC(),
+	}
+	if err := registry.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cafebabe.json"), []byte("{not valid json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	records, err := registry.List()
+	if err != nil {
+		t.Fatalf("List() error = %v, want nil despite corrupt file", err)
+	}
+	if len(records) != 1 || records[0] != record {
+		t.Fatalf("List() = %+v, want only the valid record", records)
 	}
 }

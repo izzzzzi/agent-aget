@@ -22,7 +22,7 @@ func TestInstallReportsAlreadyInstalled(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(CacheEnv, root)
 	entry := Platform{ExecutablePath: "chrome-linux64/chrome"}
-	paths, err := Paths("148.0.7778.98", "linux-x64", entry)
+	paths, err := PathsForManifest(Manifest{Browser: "chrome-for-testing", Version: "148.0.7778.98"}, "linux-x64", entry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestInstallKeepsExistingInstallWhenNewArchiveInvalid(t *testing.T) {
 		Archive:        "chrome-linux64.zip",
 		ExecutablePath: "chrome-linux64/chrome",
 	}
-	paths, err := Paths("148.0.7778.98", "linux-x64", entry)
+	paths, err := PathsForManifest(Manifest{Browser: "chrome-for-testing", Version: "148.0.7778.98"}, "linux-x64", entry)
 	if err != nil {
 		t.Fatal(err)
 	}

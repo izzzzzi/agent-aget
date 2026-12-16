@@ -2,6 +2,7 @@ package response
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -58,5 +59,76 @@ func TestMarshalErrorIncludesEmptyMessage(t *testing.T) {
 	}
 	if message != "" {
 		t.Fatalf("message = %v, want empty string", message)
+	}
+}
+
+func TestMarshalLimitedBoundsValidJSON(t *testing.T) {
+	for _, text := range []string{strings.Repeat("界", 300), strings.Repeat("\x00\n\"", 300)} {
+		value := map[string]any{"ok": false, "sid": "abc12345", "code": "test_failure", "message": text}
+		full, _ := Marshal(value)
+		for _, budget := range []int{256, 257, 512, len(full)} {
+			body, err := MarshalLimited(value, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(body) > budget || body[len(body)-1] != '\n' || !json.Valid(body) {
+				t.Fatalf("invalid bounded body: %d/%d %q", len(body), budget, body)
+			}
+			var got map[string]any
+			json.Unmarshal(body, &got)
+			if got["ok"] != false || got["sid"] != "abc12345" || got["code"] != "test_failure" {
+				t.Fatalf("lost metadata: %v", got)
+			}
+			if len(full) > budget && (got["output_truncated"] != true || got["original_bytes"] != float64(len(full))) {
+				t.Fatalf("missing truncation metadata: %v", got)
+			}
+		}
+	}
+}
+
+func TestMarshalLimitedValidationAndUnlimited(t *testing.T) {
+	for _, budget := range []int{-1, 1, 255} {
+		if _, err := MarshalLimited(map[string]any{}, budget); err == nil {
+			t.Fatalf("accepted budget %d", budget)
+		}
+	}
+	value := map[string]any{"data": strings.Repeat("x", 1000)}
+	full, _ := Marshal(value)
+	got, err := MarshalLimited(value, 0)
+	if err != nil || string(full) != string(got) {
+		t.Fatal("unlimited output changed")
+	}
+	for _, budget := range []int{256, 512} {
+		body, err := MarshalLimited(map[string]any{"ok": true, "sid": strings.Repeat("界", 1000), "code": strings.Repeat("\x00", 1000)}, budget)
+		if err != nil || len(body) > budget || !json.Valid(body) {
+			t.Fatalf("large metadata: %d %v", len(body), err)
+		}
+	}
+}
+
+func TestMarshalLimitedRetainsPresentMetadataKeys(t *testing.T) {
+	value := map[string]any{"ok": true, "sid": "abc12345", "code": map[string]any{"detail": strings.Repeat("x", 1000)}}
+	body, err := MarshalLimited(value, 256)
+	if err != nil || len(body) > 256 {
+		t.Fatalf("bounded metadata: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := got["code"]; !exists {
+		t.Fatalf("present metadata key was dropped: %s", body)
+	}
+}
+
+func TestMarshalLimitedKeepsSmallSIDWithLargeCode(t *testing.T) {
+	body, err := MarshalLimited(map[string]any{"ok": false, "sid": "abc12345", "code": strings.Repeat("x", 10000)}, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	json.Unmarshal(body, &got)
+	if got["sid"] != "abc12345" {
+		t.Fatalf("small sid changed by oversized code: %v", got["sid"])
 	}
 }

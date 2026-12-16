@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -25,7 +26,7 @@ func newDoctorCommand() *cobra.Command {
 				{Name: "snapshots_dir", Run: checkWritableDir(state.SnapshotsDir())},
 				{Name: "browser", Run: checkBrowserResolution},
 				{Name: "state_permissions", Run: checkStatePermissions},
-				{Name: "encryption_key_unused", Run: checkUnusedEncryptionKey},
+				{Name: "profile_encryption", Run: checkProfileEncryption},
 			}}.Run()
 			if err := writeJSON(cmd, result); err != nil {
 				return err
@@ -119,16 +120,14 @@ func checkStatePermissions() doctor.Detail {
 	return doctor.Detail{OK: true, Message: "state files are private (0700/0600)"}
 }
 
-// checkUnusedEncryptionKey warns about AGET_ENCRYPTION_KEY being set but
-// unused. It's informational-only: the env exists as a placeholder for future
-// encryption-at-rest support.
-func checkUnusedEncryptionKey() doctor.Detail {
-	if os.Getenv("AGET_ENCRYPTION_KEY") != "" {
-		return doctor.Detail{
-			OK:          true,
-			Message:     "AGET_ENCRYPTION_KEY is set but unused (no encryption-at-rest yet)",
-			Remediation: "unset it to avoid confusion, or keep as a placeholder",
-		}
+// checkProfileEncryption validates configuration without returning key material.
+func checkProfileEncryption() doctor.Detail {
+	raw := os.Getenv("AGET_ENCRYPTION_KEY")
+	if raw == "" {
+		return doctor.Detail{OK: true, Message: "no profile encryption key configured; new exported sidecars use plaintext private files"}
 	}
-	return doctor.Detail{OK: true, Message: "no encryption key configured (fine — state files are 0600)"}
+	if _, err := hex.DecodeString(raw); err != nil || len(raw) != 64 {
+		return doctor.Detail{OK: false, Message: "invalid profile encryption key", Remediation: "set AGET_ENCRYPTION_KEY to exactly 64 hexadecimal characters or unset it"}
+	}
+	return doctor.Detail{OK: true, Message: "profile exported-state encryption configured; Chromium working profile is outside encryption scope"}
 }

@@ -6,15 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/izzzzzi/agent-aget/internal/page"
-	"github.com/izzzzzi/agent-aget/internal/snapshot"
 	"github.com/spf13/cobra"
 )
 
 var errUnsupportedGetKind = errors.New("unsupported get kind")
 
 type batchStep struct {
+	NoLinks   bool    `json:"no_links,omitempty"`
 	Cmd       string  `json:"cmd"`
 	Selector  string  `json:"selector,omitempty"`
 	Ref       string  `json:"ref,omitempty"`
@@ -27,6 +28,10 @@ type batchStep struct {
 	Load      string  `json:"load,omitempty"`
 	Appear    string  `json:"appear,omitempty"`
 	Force     bool    `json:"force,omitempty"`
+	Value     string  `json:"value,omitempty"`
+	Confirm   bool    `json:"confirm,omitempty"`
+	Limit     int     `json:"limit,omitempty"`
+	Clean     bool    `json:"clean,omitempty"`
 }
 
 type batchError struct {
@@ -78,6 +83,8 @@ func newBatchCommand() *cobra.Command {
 					Error:   &batchError{Code: "page_connect_failed", Message: err.Error()},
 				})
 			}
+			svc = applyConfirmFlag(cmd, svc)
+			defer svc.Close(context.Background())
 
 			results := make([]map[string]any, 0, len(steps))
 			for index, step := range steps {
@@ -92,6 +99,9 @@ func newBatchCommand() *cobra.Command {
 						Error:       &batchError{Code: code, Message: stepErr.Error()},
 					})
 				}
+				if commands, ok := result["next_commands"].([]string); ok {
+					result["next_commands"] = contextCommands(commands, record)
+				}
 				results = append(results, result)
 			}
 			return writeJSON(cmd, batchResponse{OK: true, SID: sid, Results: results})
@@ -99,7 +109,9 @@ func newBatchCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
 	cmd.Flags().BoolVar(&fromStdin, "stdin", false, "read JSON batch from stdin")
+	addConfirmFlag(cmd)
 	configureAgentHelp(cmd)
+	addContextFlags(cmd)
 	return cmd
 }
 
@@ -120,13 +132,21 @@ func readBatchSteps(r io.Reader) ([]batchStep, error) {
 }
 
 func runBatchStep(ctx context.Context, svc *page.Service, sid string, step batchStep) (map[string]any, error) {
+	if step.NoLinks && step.Cmd != "snapshot" {
+		return nil, errors.New("no_links requires snapshot")
+	}
+	stepSvc := svc
+	if step.Confirm {
+		// Copy so per-step confirmation never leaks into the next step.
+		stepSvc = svc.WithConfirmedCopy(true)
+	}
 	switch step.Cmd {
 	case "snapshot":
-		result, err := svc.Snapshot(ctx, page.SnapshotOptions{SID: sid})
+		result, err := stepSvc.Snapshot(ctx, page.SnapshotOptions{SID: sid, NoLinks: step.NoLinks})
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{
+		out := map[string]any{
 			"cmd":           "snapshot",
 			"ok":            true,
 			"sid":           result.SID,
@@ -134,17 +154,21 @@ func runBatchStep(ctx context.Context, svc *page.Service, sid string, step batch
 			"title":         result.Title,
 			"elements":      result.Elements,
 			"next_commands": result.NextCommands,
-		}, nil
+		}
+		if result.OmittedLinks > 0 {
+			out["omitted_links"] = result.OmittedLinks
+		}
+		return out, nil
 	case "click":
 		if err := validateBatchTarget(step); err != nil {
 			return nil, err
 		}
 		if step.Force {
-			if err := svc.ClickForceTarget(ctx, batchTarget(sid, step)); err != nil {
+			if err := stepSvc.ClickForceTarget(ctx, batchTarget(sid, step)); err != nil {
 				return nil, err
 			}
 		} else {
-			if err := svc.ClickTarget(ctx, batchTarget(sid, step)); err != nil {
+			if err := stepSvc.ClickTarget(ctx, batchTarget(sid, step)); err != nil {
 				return nil, err
 			}
 		}
@@ -160,17 +184,85 @@ func runBatchStep(ctx context.Context, svc *page.Service, sid string, step batch
 		if step.Text == nil {
 			return nil, errors.New("text required")
 		}
-		if err := svc.Fill(ctx, page.FillOptions{Target: batchTarget(sid, step), Text: *step.Text}); err != nil {
+		if err := stepSvc.Fill(ctx, page.FillOptions{Target: batchTarget(sid, step), Text: *step.Text}); err != nil {
 			return nil, err
 		}
 		result := batchTargetResult("fill", step)
 		result["text_len"] = len(*step.Text)
 		return result, nil
+	case "type":
+		if err := validateBatchTarget(step); err != nil {
+			return nil, err
+		}
+		if step.Text == nil {
+			return nil, errors.New("text required")
+		}
+		if err := stepSvc.TypeTarget(ctx, batchTarget(sid, step), *step.Text); err != nil {
+			return nil, err
+		}
+		result := batchTargetResult("type", step)
+		result["text_len"] = len(*step.Text)
+		return result, nil
+	case "select":
+		if err := validateBatchTarget(step); err != nil {
+			return nil, err
+		}
+		if step.Value == "" {
+			return nil, errors.New("value required")
+		}
+		if err := stepSvc.Select(ctx, batchTarget(sid, step), step.Value); err != nil {
+			return nil, err
+		}
+		result := batchTargetResult("select", step)
+		result["value"] = step.Value
+		return result, nil
+	case "check":
+		if err := validateBatchTarget(step); err != nil {
+			return nil, err
+		}
+		if err := stepSvc.Check(ctx, batchTarget(sid, step)); err != nil {
+			return nil, err
+		}
+		return batchTargetResult("check", step), nil
+	case "uncheck":
+		if err := validateBatchTarget(step); err != nil {
+			return nil, err
+		}
+		if err := stepSvc.Uncheck(ctx, batchTarget(sid, step)); err != nil {
+			return nil, err
+		}
+		return batchTargetResult("uncheck", step), nil
+	case "navigate":
+		if step.URL == "" {
+			return nil, errors.New("url required")
+		}
+		if !strings.HasPrefix(step.URL, "http://") && !strings.HasPrefix(step.URL, "https://") {
+			return nil, errors.New("url must be http:// or https://")
+		}
+		if err := stepSvc.Navigate(ctx, step.URL, true); err != nil {
+			return nil, err
+		}
+		return map[string]any{"cmd": "navigate", "ok": true, "url": step.URL}, nil
+	case "read":
+		res, err := stepSvc.Read(ctx, page.ReadOptions{Limit: step.Limit, Clean: step.Clean})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"cmd":           "read",
+			"ok":            true,
+			"url":           res.URL,
+			"title":         res.Title,
+			"text":          res.Text,
+			"truncated":     res.Truncated,
+			"clean_enabled": res.CleanEnabled,
+			"clean_dropped": res.CleanDropped,
+		}, nil
 	case "press":
 		if step.Key == "" {
 			return nil, errors.New("key required")
 		}
-		if err := svc.Press(ctx, page.PressOptions{Key: step.Key}); err != nil {
+		if err := stepSvc.Press(ctx, page.PressOptions{Key: step.Key}); err != nil {
 			return nil, err
 		}
 		return map[string]any{"cmd": "press", "ok": true, "key": step.Key}, nil
@@ -182,7 +274,7 @@ func runBatchStep(ctx context.Context, svc *page.Service, sid string, step batch
 			return nil, errors.New("ref is not supported for wait")
 		}
 		if step.Appear != "" {
-			if err := svc.WaitAppearTarget(ctx, page.ActionTarget{Selector: step.Appear}); err != nil {
+			if err := stepSvc.WaitAppearTarget(ctx, page.ActionTarget{Selector: step.Appear}); err != nil {
 				return nil, err
 			}
 			return map[string]any{"cmd": "wait", "ok": true, "appear": step.Appear}, nil
@@ -191,7 +283,7 @@ func runBatchStep(ctx context.Context, svc *page.Service, sid string, step batch
 		if step.Text != nil {
 			text = *step.Text
 		}
-		if err := svc.Wait(ctx, page.WaitOptions{Target: page.ActionTarget{Selector: step.Selector}, Text: text, URL: step.URL, Load: step.Load}); err != nil {
+		if err := stepSvc.Wait(ctx, page.WaitOptions{Target: page.ActionTarget{Selector: step.Selector}, Text: text, URL: step.URL, Load: step.Load}); err != nil {
 			return nil, err
 		}
 		return map[string]any{"cmd": "wait", "ok": true}, nil
@@ -203,7 +295,7 @@ func runBatchStep(ctx context.Context, svc *page.Service, sid string, step batch
 		if pixels == 0 {
 			pixels = 800
 		}
-		if err := svc.Scroll(ctx, page.ScrollOptions{Direction: step.Direction, Pixels: pixels}); err != nil {
+		if err := stepSvc.Scroll(ctx, page.ScrollOptions{Direction: step.Direction, Pixels: pixels}); err != nil {
 			return nil, err
 		}
 		return map[string]any{"cmd": "scroll", "ok": true, "direction": step.Direction, "pixels": pixels}, nil
@@ -219,7 +311,7 @@ func runBatchStep(ctx context.Context, svc *page.Service, sid string, step batch
 		} else if step.Selector != "" || step.Ref != "" {
 			return nil, errors.New("selector/ref only valid for text, html, or value")
 		}
-		value, err := svc.Get(ctx, page.GetOptions{Kind: step.Kind, Target: batchTarget(sid, step)})
+		value, err := stepSvc.Get(ctx, page.GetOptions{Kind: step.Kind, Target: batchTarget(sid, step)})
 		if err != nil {
 			return nil, err
 		}
@@ -258,12 +350,12 @@ func batchTargetResult(command string, step batchStep) map[string]any {
 }
 
 func batchErrorCode(step batchStep, err error) string {
-	if errors.Is(err, snapshot.ErrRefNotFound) || errors.Is(err, snapshot.ErrNotFound) || errors.Is(err, page.ErrRefNotFound) {
-		return "ref_not_found"
+	if code := actionErrorCode(err); code != "" {
+		return code
 	}
 	if step.Cmd == "wait" {
 		switch err.Error() {
-		case "exactly one wait condition required", "ref is not supported for wait":
+		case "exactly one wait condition required", "ref is not supported for wait", "no_links requires snapshot":
 			return "invalid_args"
 		default:
 			return "page_wait_timeout"
@@ -273,7 +365,7 @@ func batchErrorCode(step batchStep, err error) string {
 		return "invalid_args"
 	}
 	switch step.Cmd {
-	case "", "click", "fill", "press", "scroll", "get", "snapshot":
+	case "", "click", "fill", "type", "select", "check", "uncheck", "navigate", "read", "press", "scroll", "get", "snapshot":
 		if isBatchValidationError(err) {
 			return "invalid_args"
 		}
@@ -293,12 +385,15 @@ func countBatchWaitConditions(step batchStep) int {
 
 func isBatchValidationError(err error) bool {
 	switch err.Error() {
-	case "selector or ref required",
+	case "no_links requires snapshot", "selector or ref required",
 		"selector and ref are mutually exclusive",
 		"text required",
 		"key required",
 		"direction required",
 		"cmd required",
+		"value required",
+		"url required",
+		"url must be http:// or https://",
 		"selector/ref only valid for text, html, or value":
 		return true
 	default:
