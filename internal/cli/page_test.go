@@ -856,7 +856,7 @@ type recordingDriver struct {
 	closed            bool
 }
 
-func (d *recordingDriver) Read(context.Context) (cdp.PageState, error) {
+func (d *recordingDriver) Read(context.Context, int) (cdp.PageState, error) {
 	return d.state, nil
 }
 
@@ -996,7 +996,7 @@ type blockingDriver struct {
 	readCanceled bool
 }
 
-func (d *blockingDriver) Read(ctx context.Context) (cdp.PageState, error) {
+func (d *blockingDriver) Read(ctx context.Context, _ int) (cdp.PageState, error) {
 	<-ctx.Done()
 	d.readCanceled = true
 	return cdp.PageState{}, ctx.Err()

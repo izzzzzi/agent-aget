@@ -61,6 +61,7 @@ type fakeDriver struct {
 	state          cdp.PageState
 	snapshot       cdp.SnapshotState
 	readCalls      int
+	readLimit      int
 	clicked        string
 	typedSelector  string
 	typedText      string
@@ -79,8 +80,9 @@ type fakeDriver struct {
 	closed         bool
 }
 
-func (f *fakeDriver) Read(ctx context.Context) (cdp.PageState, error) {
+func (f *fakeDriver) Read(ctx context.Context, lineLimit int) (cdp.PageState, error) {
 	f.readCalls++
+	f.readLimit = lineLimit
 	return f.state, nil
 }
 
@@ -200,6 +202,9 @@ func TestReadLimitsTextLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if driver.readLimit != 2 {
+		t.Fatalf("driver read limit = %d, want 2", driver.readLimit)
+	}
 	if len(got.Text) != 2 || got.Text[0] != "one" || got.Text[1] != "two" {
 		t.Fatalf("text = %#v", got.Text)
 	}
@@ -225,18 +230,24 @@ func TestReadCleanDropsBoilerplate(t *testing.T) {
 	service := NewService(driver)
 
 	// Default (clean off): boilerplate is preserved.
-	plain, err := service.Read(context.Background(), ReadOptions{Limit: 80})
+	plain, err := service.Read(context.Background(), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if driver.readLimit != 80 {
+		t.Fatalf("default driver read limit = %d, want 80", driver.readLimit)
 	}
 	if len(plain.Text) != 4 {
 		t.Fatalf("clean off: expected 4 lines, got %#v", plain.Text)
 	}
 
 	// Clean on: boilerplate dropped, content kept.
-	got, err := service.Read(context.Background(), ReadOptions{Limit: 80, Clean: true})
+	got, err := service.Read(context.Background(), ReadOptions{Limit: 2, Clean: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if driver.readLimit != 0 || got.Truncated {
+		t.Fatalf("clean driver read limit = %d, truncated = %v", driver.readLimit, got.Truncated)
 	}
 	if !got.CleanEnabled {
 		t.Fatalf("CleanEnabled = false, want true")

@@ -152,7 +152,7 @@ func authorizeArtifactClick(ctx context.Context, driver cdp.Driver, confirmed bo
 	if p == nil || !p.IsLoaded() {
 		return nil
 	}
-	state, err := driver.Read(ctx)
+	state, err := driver.Read(ctx, 0)
 	if err != nil {
 		return err
 	}

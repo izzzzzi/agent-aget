@@ -36,6 +36,36 @@ func TestWaitForPageURLAcceptsNonBlankPageTarget(t *testing.T) {
 	}
 }
 
+func TestBodyTextExprBoundsTransferAtNonblankLines(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node required for the text expression test")
+	}
+	// U+0085 is space to strings.TrimSpace, U+FEFF is not. JS trim differs on both.
+	script := fmt.Sprintf(`
+const assert = require("node:assert/strict");
+const prefix = "\n\t\u0085\n  first\rpart  \n\u00a0\n\ufeff";
+let text = prefix + "\n\u2028\nthird\nfourth", reads = 0;
+const document = { body: { get innerText() { reads++; return text; } } };
+const ready = () => %s, read = () => %s;
+assert.equal(ready(), true);
+assert.equal(reads, 1);
+assert.equal(read(), prefix);
+assert.equal(%s, text);
+text = "one\n\n\u0085\n ";
+assert.equal(read(), text);
+text = "";
+assert.equal(ready(), "");
+assert.equal(read(), "");
+document.body = null;
+assert.equal(ready(), null);
+assert.equal(read(), "");
+`, readableBodyExpr(), bodyTextExpr(1), bodyTextExpr(0))
+	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("body text expression: %v\n%s", err, out)
+	}
+}
+
 func TestSnapshotSelectorsTargetDuplicateButtons(t *testing.T) {
 	elements := snapshotElementsForHTML(t, `<!doctype html>
 <html><head><title>selectors</title></head><body>
