@@ -129,6 +129,17 @@ func fetchPageTargets(ctx context.Context, debugURL string) ([]pageTarget, error
 	return targets, nil
 }
 
+const snapshotCandidatesExpr = `Array.from(document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link],[role=option],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=listbox],[role=listitem],[tabindex],[onclick],div[data-group-id],span[data-id]')).slice(0, 200)`
+
+func snapshotReadyExpr() string {
+	// Loaded forms and icon links can be usable without any rendered text.
+	return `(` + readableBodyExpr() + `) || (` + readyStateExpr() + ` && ` + snapshotCandidatesExpr + `.some(el => {
+	  if (!el.checkVisibility?.({opacityProperty:true, visibilityProperty:true}) || el.closest('[aria-hidden=true i],[inert]')) return false;
+	  const rect = el.getBoundingClientRect();
+	  return rect.width > 0 && rect.height > 0;
+	}))`
+}
+
 func snapshotScript(selector string) string {
 	encoded, _ := json.Marshal(selector)
 	return `((selector) => {
@@ -234,8 +245,7 @@ func snapshotScript(selector string) string {
         const el = document.querySelector(selector);
         return el ? identity(el) : '';
       }
-      const candidates = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link],[role=option],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=listbox],[role=listitem],[tabindex],[onclick],div[data-group-id],span[data-id]'));
-	  const selected = candidates.slice(0, 200);
+      const selected = ` + snapshotCandidatesExpr + `;
       return JSON.stringify({url:location.href,title:document.title,identities:selected.map(identity),elements:selected.map((el, index) => ({
 	    ref: '@e' + (index + 1),
 	    kind: kindFor(el),
