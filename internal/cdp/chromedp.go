@@ -177,11 +177,21 @@ func snapshotScript(selector string) string {
 	    const parts = [];
 	    let current = el;
 	    while (current && current.nodeType === Node.ELEMENT_NODE) {
-	      let part = current.tagName.toLowerCase();
+	      const tag = current.tagName;
+	      let part = tag.toLowerCase();
 	      const parent = current.parentElement;
 	      if (parent) {
-	        const same = Array.from(parent.children).filter((child) => child.tagName === current.tagName);
-	        if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(current) + 1) + ')';
+	        const children = parent.children;
+	        let count = 0, index = 0;
+	        for (let i = 0; i < children.length; i++) {
+	          const child = children[i];
+	          if (child.tagName !== tag) continue;
+	          count++;
+	          if (child === current) index = count;
+	          // Only the first match needs a lookahead to distinguish a unique tag.
+	          if (index && count > 1) break;
+	        }
+	        if (count > 1) part += ':nth-of-type(' + index + ')';
 	      }
 	      parts.unshift(part);
 	      current = parent;

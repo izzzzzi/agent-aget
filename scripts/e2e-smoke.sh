@@ -72,6 +72,22 @@ expect_stale
 "$AGET" page snapshot -s "$SID1" >/dev/null || fail "new document snapshot"
 "$AGET" page click -s "$SID1" --ref @e1 >/dev/null || fail "fresh ref"
 "$AGET" page network stop -s "$SID1" >/dev/null || fail "network stop"
+
+cat > "$SITE/siblings.html" <<'HTML'
+<!doctype html><form><button>One</button>gap<!-- gap --><input name="firstElementChild" id="field">
+<textarea></textarea><button>Two</button><button>Three</button></form>
+HTML
+"$AGET" page navigate -s "$SID1" --url "$URL/siblings.html" >/dev/null || fail "navigate to siblings"
+"$AGET" page wait -s "$SID1" --text Three >/dev/null || fail "siblings not ready"
+OUT="$("$AGET" page snapshot -s "$SID1" 2>&1)" || fail "snapshot siblings: $OUT"
+echo "$OUT" | node -e '
+  const {elements} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+  const p = "html > body > form > ";
+  require("node:assert/strict").deepEqual(elements.map(e => e.selector), [
+    p + "button:nth-of-type(1)", "#field", p + "textarea", p + "button:nth-of-type(2)", p + "button:nth-of-type(3)",
+  ]);
+' || fail "unexpected sibling selectors"
+
 "$AGET" profile save smoke -s "$SID1" >/dev/null || fail "profile export"
 OUT="$("$AGET" session close -s "$SID1" 2>&1)" || fail "close1: $OUT"
 ACTIVE=""
