@@ -289,7 +289,7 @@ func (d *failingBatchDriver) Press(context.Context, string) error {
 	return nil
 }
 
-func writeBatchPolicy(t *testing.T, rules string) {
+func setTestPolicy(t *testing.T, rules string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy.json")
@@ -338,7 +338,7 @@ func TestBatchMissingPolicyStopsBeforeClickAndRecovers(t *testing.T) {
 func TestBatchDeniedActionReturnsActionDeniedCode(t *testing.T) {
 	t.Setenv("AGET_STATE_DIR", t.TempDir())
 	saveTestSession(t, "abc12345", "http://127.0.0.1:9222")
-	writeBatchPolicy(t, `{"action":"click"}`)
+	setTestPolicy(t, `{"action":"click"}`)
 	driver := &recordingDriver{}
 	restore := replaceChromeDPDriverForTest(t, driver)
 	defer restore()
@@ -359,7 +359,7 @@ func TestBatchDeniedActionReturnsActionDeniedCode(t *testing.T) {
 func TestBatchConfirmRequiredReturnsConfirmationCode(t *testing.T) {
 	t.Setenv("AGET_STATE_DIR", t.TempDir())
 	saveTestSession(t, "abc12345", "http://127.0.0.1:9222")
-	writeBatchPolicy(t, `{"action":"click","require_confirm":true}`)
+	setTestPolicy(t, `{"action":"click","require_confirm":true}`)
 	driver := &recordingDriver{}
 	restore := replaceChromeDPDriverForTest(t, driver)
 	defer restore()
@@ -377,7 +377,7 @@ func TestBatchConfirmRequiredReturnsConfirmationCode(t *testing.T) {
 func TestBatchPerStepConfirmDoesNotLeakToNextStep(t *testing.T) {
 	t.Setenv("AGET_STATE_DIR", t.TempDir())
 	saveTestSession(t, "abc12345", "http://127.0.0.1:9222")
-	writeBatchPolicy(t, `{"action":"click","require_confirm":true}`)
+	setTestPolicy(t, `{"action":"click","require_confirm":true}`)
 	driver := &recordingDriver{}
 	restore := replaceChromeDPDriverForTest(t, driver)
 	defer restore()
