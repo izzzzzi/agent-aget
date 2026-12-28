@@ -12,12 +12,16 @@ import (
 	"time"
 )
 
+func listenerLockPath(sid string) string {
+	return filepath.Join(state.SessionsDir(), sid+".listeners")
+}
+
 // Serialize lifecycle transitions across processes and both diagnostic kinds.
 func lockListenerTransition(sid string) (func(), error) {
 	if !ids.ValidSessionID(sid) {
 		return nil, fmt.Errorf("invalid session id")
 	}
-	return profilestore.LockState(filepath.Join(state.SessionsDir(), sid+".listeners"))
+	return profilestore.LockState(listenerLockPath(sid))
 }
 func removeListenerOwned(base, sid string, pid int) error {
 	release, err := lockListenerTransition(sid)

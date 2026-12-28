@@ -8,9 +8,26 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/izzzzzi/agent-aget/internal/profile"
 )
 
 func detachListener(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
+
+func removeConsoleListener(base, sid string, pid int) {
+	// A stopping parent already owns this lock and removes the marker.
+	release, err := profile.TryLockState(listenerLockPath(sid))
+	if err != nil {
+		return
+	}
+	defer release()
+	_ = removeListenerOwnedLocked(base, sid, pid)
+}
+
+func isZombie(pid int) bool {
+	status, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
+	return err == nil && strings.HasPrefix(strings.TrimSpace(string(status)), "Z")
+}
 
 func processExists(pid int) bool {
 	if pid <= 0 {
