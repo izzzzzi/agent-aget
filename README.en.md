@@ -34,7 +34,7 @@ Expect `https://example.org/` and the title `Example Domain` in the `title` fiel
 aget session close -s SID
 ```
 
-This guide targets **aget 0.7.0**. If a command is missing, check `aget version` and `aget --help`.
+This guide targets **aget 0.7.1**. If a command is missing, check `aget version` and `aget --help`.
 
 <details>
 <summary>Platforms, browser selection and local builds</summary>
