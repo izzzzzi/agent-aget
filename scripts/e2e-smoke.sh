@@ -18,6 +18,15 @@ fail() { echo "SMOKE FAIL: $1" >&2; exit 1; }
 # --- tiny fixture server ---------------------------------------------------
 SITE="$ROOT/site"
 mkdir "$SITE" || exit 1
+cat > "$SITE/labels.html" <<'HTML'
+<!doctype html>
+<label>Street<input id="street"></label>
+<label>Wrapped<input id="city"></label>
+<label for="city">City</label><label for="city">Later</label>
+<label for="area">City</label><input id="area" aria-label="Region">
+<label for="code">City</label><span id="postal">Postal</span><input id="code" aria-labelledby="postal">
+<label for="dup">Account</label><input id="dup" data-testid="first"><input id="dup" data-testid="second">
+HTML
 cat > "$SITE/index.html" <<'HTML'
 <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>aget smoke</title></head>
 <body><h1>smoke ready</h1><button id="b" type="button" onclick="document.getElementById('r').textContent='hit';this.replaceWith(this.cloneNode(true))">Go</button><div id="r"></div></body></html>
@@ -110,6 +119,21 @@ ACTIVE="$SID2"
 [ -n "$SID2" ] || fail "reopen returned no sid: $OUT"
 OUT="$("$AGET" profile delete smoke 2>&1)" && fail "deleted active profile"
 [ "$(echo "$OUT" | json_field code)" = profile_in_use ] || fail "missing profile protection"
+
+"$AGET" page navigate -s "$SID2" --url "$URL/labels.html" >/dev/null || fail "navigate to labels"
+"$AGET" page wait -s "$SID2" --text Account >/dev/null || fail "labels fixture not ready"
+expect_textbox_name() {
+  local expected="$1"
+  shift
+  OUT="$("$AGET" page find -s "$SID2" --role textbox --name "$@" 2>&1)" || fail "find textbox $*: $OUT"
+  [ "$(echo "$OUT" | json_field selector)" = "$expected" ] || fail "textbox $* expected $expected: $OUT"
+}
+expect_textbox_name '#city' City
+expect_textbox_name '#street' Street
+expect_textbox_name '#area' Region
+expect_textbox_name '#code' Postal
+expect_textbox_name '[data-testid="second"]' Account --nth 2
+
 "$AGET" session close -s "$SID2" >/dev/null 2>&1 || fail "close2"
 "$AGET" profile delete smoke >/dev/null || fail "profile delete"
 ACTIVE=""
