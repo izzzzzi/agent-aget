@@ -7,6 +7,17 @@ import (
 	"testing"
 )
 
+func BenchmarkRedactedJSON(b *testing.B) {
+	const row = `{"id":1234,"x":0,"y":1,"z":2,"v":3,"flag":true,"team":1,"alt":2}`
+	r := &Request{ResponseBody: "[" + strings.Repeat(row+",", 7999) + row + "]"}
+	b.SetBytes(int64(len(r.ResponseBody)))
+	for b.Loop() {
+		if len(Redacted(r).ResponseBody) != len(r.ResponseBody) {
+			b.Fatal("unexpected response size")
+		}
+	}
+}
+
 func BenchmarkCaptureLog(b *testing.B) {
 	for _, n := range []int{100, 1000, 10000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {

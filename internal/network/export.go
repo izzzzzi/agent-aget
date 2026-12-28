@@ -9,8 +9,10 @@ import (
 
 const redacted = "[REDACTED]"
 
+var sensitiveKeyReplacer = strings.NewReplacer("-", "", "_", "", ".", "")
+
 func sensitive(name string) bool {
-	n := strings.ToLower(strings.NewReplacer("-", "", "_", "", ".", "").Replace(name))
+	n := strings.ToLower(sensitiveKeyReplacer.Replace(name))
 	switch n {
 	case "authorization", "proxyauthorization", "cookie", "setcookie", "password", "passwd", "secret", "token", "accesstoken", "refreshtoken", "idtoken", "apikey", "xapikey", "session", "sessionid", "csrf", "csrftoken", "xcsrftoken":
 		return true
