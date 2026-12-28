@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/izzzzzi/agent-aget/internal/session"
@@ -244,6 +245,24 @@ func sseSessionSIDs(payload map[string]any) []string {
 		}
 	}
 	return ids
+}
+
+func TestStreamFlushesEmptyListBeforeFirstTick(t *testing.T) {
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		srv := New(0)
+		ctx, cancel := context.WithTimeout(t.Context(), srv.streamInterval/2)
+		defer cancel()
+		w := httptest.NewRecorder()
+		srv.handleStream(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/stream", nil))
+		if !w.Flushed {
+			t.Fatal("no initial event before the first tick")
+		}
+		event := readSSEEvent(t, bufio.NewScanner(w.Body))
+		if sessions, ok := event["sessions"].([]any); !ok || len(sessions) != 0 {
+			t.Fatalf("initial sessions = %#v, want []", event["sessions"])
+		}
+	})
 }
 
 func TestStreamSendsInitialAndDetectsReplacement(t *testing.T) {
