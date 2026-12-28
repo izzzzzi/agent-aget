@@ -23,6 +23,12 @@ cat > "$SITE/index.html" <<'HTML'
 <body><h1>smoke ready</h1><button id="b" type="button" onclick="document.getElementById('r').textContent='hit';this.replaceWith(this.cloneNode(true))">Go</button><div id="r"></div></body></html>
 HTML
 cp "$SITE/index.html" "$SITE/second.html"
+cat > "$SITE/find.html" <<'HTML'
+<!doctype html><section id="group" role="group" data-testid="edits">
+  <div role="group" data-testid="edits"><span id="one">Edit</span></div>
+  <div><span id="two">Edit</span></div>
+</section>
+HTML
 mkfifo "$ROOT/port" || exit 1
 python3 - "$SITE" >"$ROOT/port" 2>"$ROOT/http.log" <<'PYTHON' &
 from functools import partial
@@ -120,6 +126,21 @@ TABS="$(echo "$OUT" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end
 
 OUT="$("$AGET" page js -s "$SID3" --expr 'window.innerWidth' 2>&1)" || fail "mobile js: $OUT"
 echo "$OUT" | grep -q '375' || fail "mobile viewport width is not 375: $OUT"
+
+"$AGET" page navigate -s "$SID3" --url "$URL/find.html" >/dev/null || fail "navigate to find fixture"
+"$AGET" page wait -s "$SID3" --text Edit >/dev/null || fail "find fixture not ready"
+OUT="$("$AGET" page find -s "$SID3" --text Edit 2>&1)" && fail "ambiguous text accepted"
+[ "$(echo "$OUT" | json_field code)" = locator_ambiguous ] || fail "expected two matching leaves"
+expect_find() {
+  local expected="$1"
+  shift
+  OUT="$("$AGET" page find -s "$SID3" "$@" 2>&1)" || fail "find $*: $OUT"
+  [ "$(echo "$OUT" | json_field selector)" = "$expected" ] || fail "find $* expected $expected: $OUT"
+}
+expect_find '#one' --text Edit --nth 1
+expect_find '#two' --name Edit --nth 2
+expect_find '#group' --role group --text Edit --nth 1
+expect_find '#group' --testid edits --text Edit --nth 1
 
 "$AGET" session close -s "$SID3" >/dev/null 2>&1 || fail "close3"
 ACTIVE=""
