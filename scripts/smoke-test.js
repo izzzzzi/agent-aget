@@ -2,13 +2,13 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 const { target } = require('./platform');
 const { expectedArchives, verifyArtifactFiles } = require('./release-contract-test');
 
 const root = path.join(__dirname, '..');
-const nativeDir = path.join(root, 'native');
 
 assert.deepEqual(target('linux', 'x64'), {
   os: 'linux',
@@ -53,40 +53,39 @@ assert.throws(() => verifyArtifactFiles([
   'checksums.txt',
 ], '1.0.0'), /missing snapshot archive/);
 
-const info = target();
-const binaryPath = path.join(nativeDir, `aget${info.ext}`);
-const fake = process.platform === 'win32'
-  ? '#!/usr/bin/env node\r\nconsole.log(`aget smoke ${process.argv.slice(2).join(" ")}`);\r\n'
-  : '#!/bin/sh\necho "aget smoke $*"\n';
-
-const nativeExisted = fs.existsSync(nativeDir);
-const binaryExisted = fs.existsSync(binaryPath);
-const originalBinary = binaryExisted ? fs.readFileSync(binaryPath) : null;
-const originalMode = binaryExisted ? fs.statSync(binaryPath).mode & 0o777 : null;
-
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'aget smoke-'));
 try {
-  fs.mkdirSync(nativeDir, { recursive: true });
-  fs.writeFileSync(binaryPath, fake, { mode: 0o755 });
-  fs.chmodSync(binaryPath, 0o755);
+  const pkg = path.join(temp, 'node_modules', 'agent-aget');
+  for (const file of ['package.json', 'bin/aget.js', 'scripts/install.js', 'scripts/platform.js']) {
+    const dest = path.join(pkg, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.join(root, file), dest);
+  }
 
-  const result = spawnSync(process.execPath, [path.join(root, 'bin', 'aget.js'), 'arg-one'], {
-    cwd: root,
-    encoding: 'utf8',
+  const entry = path.join(pkg, 'bin', 'aget.js');
+  const install = () => execFileSync(process.execPath, ['scripts/install.js'], {
+    cwd: pkg,
+    env: { ...process.env, AGENT_AGET_SKIP_DOWNLOAD: '1', npm_config_user_agent: 'npm/10' },
   });
+  const options = { cwd: temp, encoding: 'utf8' };
 
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /aget smoke/);
+  // Even a checkout under node_modules must keep its source launcher.
+  const sourceMarker = path.join(pkg, 'go.mod');
+  fs.writeFileSync(sourceMarker, '');
+  install();
+  assert.equal(fs.lstatSync(entry).isSymbolicLink(), false);
+  assert.equal(execFileSync(process.execPath, [entry, 'arg-one'], options).trim(), 'aget smoke arg-one');
+
+  fs.unlinkSync(sourceMarker);
+  install();
+  if (process.platform === 'win32') {
+    assert.equal(fs.lstatSync(entry).isSymbolicLink(), false);
+  } else {
+    assert.equal(fs.readlinkSync(entry), '../native/aget');
+    assert.equal(execFileSync(entry, ['arg one', '$two'], options).trim(), 'aget smoke arg one $two');
+  }
 
   console.log('smoke ok');
 } finally {
-  if (binaryExisted) {
-    fs.writeFileSync(binaryPath, originalBinary, { mode: originalMode });
-    fs.chmodSync(binaryPath, originalMode);
-  } else {
-    fs.rmSync(binaryPath, { force: true });
-  }
-
-  if (!nativeExisted && fs.existsSync(nativeDir) && fs.readdirSync(nativeDir).length === 0) {
-    fs.rmdirSync(nativeDir);
-  }
+  fs.rmSync(temp, { recursive: true, force: true });
 }

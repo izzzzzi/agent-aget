@@ -20,6 +20,30 @@ function binaryPath(info) {
   return path.join(nativeDir, `aget${info.ext}`);
 }
 
+function linkInstalledBinary() {
+  // npm on POSIX links the command to bin/aget.js before postinstall.
+  // Leave Windows shims, other package managers and linked checkouts alone.
+  if (process.platform === 'win32' ||
+      !process.env.npm_config_user_agent?.startsWith('npm/') ||
+      path.basename(path.dirname(root)) !== 'node_modules' ||
+      fs.existsSync(path.join(root, 'go.mod'))) {
+    return;
+  }
+
+  const entry = path.join(root, 'bin', 'aget.js');
+  const temporary = `${entry}.${process.pid}`;
+  try {
+    fs.symlinkSync('../native/aget', temporary);
+    try {
+      fs.renameSync(temporary, entry);
+    } catch {
+      fs.rmSync(temporary, { force: true });
+    }
+  } catch {
+    // The original Node launcher still works if symlinks are unavailable.
+  }
+}
+
 function writeFakeExecutable(info) {
   ensureNativeDir();
   const body = process.platform === 'win32'
@@ -201,7 +225,7 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+main().then(linkInstalledBinary).catch((error) => {
   console.error(error.message);
   process.exit(1);
 });
