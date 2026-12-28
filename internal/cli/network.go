@@ -227,15 +227,15 @@ func newNetworkStopCommand() *cobra.Command {
 			}
 			_ = os.Remove(state.NetworkErrPath(sid))
 
-			store := network.Summaries(state.NetworkLogPath(sid))
-			if err := store.Err(); err != nil {
+			captured, err := network.CountRequests(state.NetworkLogPath(sid))
+			if err != nil {
 				return writeError(cmd, "capture_read_failed", err.Error(), nil)
 			}
 			return writeJSON(cmd, map[string]any{
 				"ok":       true,
 				"sid":      sid,
 				"state":    "stopped",
-				"captured": store.Len(),
+				"captured": captured,
 			})
 		},
 	}

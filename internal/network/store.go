@@ -42,6 +42,7 @@ type Store struct {
 	requests     []*Request
 	byID         map[int]*Request
 	nextID       int
+	count        int
 	err          error
 	needsNewline bool
 }
@@ -53,9 +54,21 @@ type update struct {
 	Duration *int64 `json:"duration_ms,omitempty"`
 }
 
+const (
+	writerOnly = -1
+	countOnly  = -2
+)
+
 func NewStore(path string) *Store  { return load(path, 0, false) }
-func NewWriter(path string) *Store { return load(path, -1, false) }
+func NewWriter(path string) *Store { return load(path, writerOnly, false) }
 func Summaries(path string) *Store { return load(path, 0, true) }
+
+// CountRequests counts the same base rows as Summaries without retaining them.
+func CountRequests(path string) (int, error) {
+	s := load(path, countOnly, false)
+	return s.count, s.err
+}
+
 func ReadRequest(path string, id int) (*Request, error) {
 	if id < 1 {
 		return nil, nil
@@ -117,8 +130,38 @@ func mayContainID(data, id []byte) bool {
 	}
 }
 
+// A body update below nextID cannot change the high-water mark or row count.
+// Fall back to the decoder if another key could override id or update.
+func knownBodyUpdate(data []byte, nextID int) bool {
+	rest, ok := bytes.CutPrefix(data, []byte(`{"id":`))
+	if !ok {
+		return false
+	}
+	raw, rest, _ := bytes.Cut(rest, []byte(","))
+	if !bytes.HasPrefix(rest, []byte(`"update":"response"`)) && !bytes.HasPrefix(rest, []byte(`"update":"request"`)) {
+		return false
+	}
+	var id int
+	if json.Unmarshal(raw, &id) != nil || id < 1 || id >= nextID {
+		return false
+	}
+	for {
+		_, rest, ok = bytes.Cut(rest, []byte(","))
+		if !ok {
+			return true
+		}
+		rest = bytes.TrimSpace(rest)
+		if len(rest) > 0 && rest[0] == '"' && !bytes.HasPrefix(rest, []byte(`"body":`)) && !bytes.HasPrefix(rest, []byte(`"duration_ms":`)) {
+			return false
+		}
+	}
+}
+
 // Skip torn rows without discarding the valid records after them.
 func (s *Store) replay(data []byte, only int, summary bool) {
+	if only < 0 && knownBodyUpdate(data, s.nextID) {
+		return
+	}
 	var header struct {
 		ID    int    `json:"id"`
 		Field string `json:"update"`
@@ -129,7 +172,7 @@ func (s *Store) replay(data []byte, only int, summary bool) {
 	if header.ID >= s.nextID {
 		s.nextID = header.ID + 1
 	}
-	if only != 0 && only != header.ID {
+	if only == writerOnly || (only > 0 && only != header.ID) {
 		return
 	}
 	if header.Field != "" {
@@ -141,6 +184,10 @@ func (s *Store) replay(data []byte, only int, summary bool) {
 	}
 	var r Request
 	if json.Unmarshal(data, &r) != nil {
+		return
+	}
+	if only == countOnly {
+		s.count++
 		return
 	}
 	if summary {
