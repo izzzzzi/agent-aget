@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/izzzzzi/agent-aget/internal/ids"
 	"github.com/izzzzzi/agent-aget/internal/network"
@@ -103,25 +102,15 @@ func newNetworkStartCommand() *cobra.Command {
 
 			_ = errLog.Close()
 			pid := listenCmd.Process.Pid
-			// Release the process — we track it via PID file
-			_ = listenCmd.Process.Release()
 
-			// Write PID file so network stop can find the listener
-			if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
-				// Kill the child if we can't track it
-				killListener(pid) //nolint:errcheck
+			// Do not miss requests fired immediately after start.
+			ready, err := registerListener(listenCmd, pidPath, strconv.Itoa(pid)+"\n", state.NetworkReadyPath(sid))
+			if err != nil {
 				return writeError(cmd, "capture_failed", "could not write pid file: "+err.Error(), nil)
 			}
-
-			// Wait for the listener to enable the Network domain before returning,
-			// otherwise requests fired right after start are missed.
-			readyPath := state.NetworkReadyPath(sid)
-			if !waitForListenerReady(readyPath, pid, 5*time.Second) {
-				killListener(pid)  //nolint:errcheck
-				os.Remove(pidPath) //nolint:errcheck
+			if !ready {
 				return writeError(cmd, "capture_failed", "listener did not become ready in time", nil)
 			}
-			os.Remove(readyPath) //nolint:errcheck
 
 			return writeJSON(cmd, map[string]any{
 				"ok":    true,
