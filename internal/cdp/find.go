@@ -100,6 +100,24 @@ func findScript(specJSON string) string {
 	    if (tag === 'select') return 'combobox';
 	    return tag;
 	  };
+	  let firstLabelLookup = true;
+	  let labelsById;
+	  const labelFor = (id) => {
+	    // A narrow locator may need just one label. Index only on the second lookup.
+	    if (firstLabelLookup) {
+	      firstLabelLookup = false;
+	      return document.querySelector('label[for="' + cssEscape(id) + '"]');
+	    }
+	    if (!labelsById) {
+	      // Keep the first explicit label in document order, even for duplicate IDs.
+	      labelsById = new Map();
+	      for (const label of document.querySelectorAll('label[for]')) {
+	        const target = label.getAttribute('for');
+	        if (!labelsById.has(target)) labelsById.set(target, label);
+	      }
+	    }
+	    return labelsById.get(id);
+	  };
 	  const accName = (el) => {
 	    const aria = el.getAttribute('aria-label');
 	    if (aria) return aria.trim();
@@ -109,7 +127,7 @@ func findScript(specJSON string) string {
 	      if (ref) return (ref.innerText || ref.textContent || '').trim();
 	    }
 	    if (el.id) {
-	      const lbl = document.querySelector('label[for="' + cssStringEscape(el.id) + '"]');
+	      const lbl = labelFor(el.id);
 	      if (lbl) return (lbl.innerText || lbl.textContent || '').trim();
 	    }
 	    const wrapLabel = el.closest && el.closest('label');
