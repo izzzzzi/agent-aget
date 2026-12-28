@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"github.com/izzzzzi/agent-aget/internal/state"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -34,5 +38,34 @@ func TestConsoleEvidencePersistsAndClears(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("did not clear journal")
+	}
+}
+
+func TestConsoleClearReclaimsOnlyDeadListener(t *testing.T) {
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	const sid = "1234abcd"
+	if err := os.MkdirAll(state.ConsoleDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	pidPath := filepath.Join(state.ConsoleDir(), sid+".pid")
+	clear := []string{"page", "console", "clear", "-s", sid}
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, err := executeForTest(clear...); err == nil || !strings.Contains(stderr, "capture_active") {
+		t.Fatalf("cleared live listener: %v, %s", err, stderr)
+	}
+	child := exec.Command(os.Args[0], "-test.run=^$")
+	if err := child.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(child.ProcessState.Pid())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, err := executeForTest(clear...); err != nil {
+		t.Fatalf("could not clear exited listener: %v, %s", err, stderr)
+	}
+	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+		t.Fatalf("left stale PID: %v", err)
 	}
 }

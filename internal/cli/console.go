@@ -46,6 +46,14 @@ func consoleAction(action string) *cobra.Command {
 				return err
 			}
 			defer release()
+			// A listener stopped outside aget can leave its PID behind.
+			if data, err := os.ReadFile(pidPath); err == nil {
+				if pid, err := strconv.Atoi(string(data)); err == nil && pid > 0 && !processExists(pid) {
+					if err := removeListenerOwnedLocked(base, sid, pid); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		switch action {
 		case "start":
@@ -174,7 +182,7 @@ func consoleAction(action string) *cobra.Command {
 			if err = os.WriteFile(ready, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
 				return err
 			}
-			defer removeListenerOwned(base, sid, os.Getpid())
+			// The stopping parent holds the transition lock and removes the PID.
 			signals := make(chan os.Signal, 1)
 			signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 			defer signal.Stop(signals)
