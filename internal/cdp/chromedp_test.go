@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -225,15 +224,25 @@ func cliFixture(t *testing.T, html string) string {
 	if os.Getenv("AGET_RUN_CHROME_TESTS") != "1" {
 		t.Skip("set AGET_RUN_CHROME_TESTS=1 and put built aget on PATH for CLI smoke")
 	}
-	result, err := cliResult("open", "data:text/html,"+url.PathEscape(html), "-n", "native-regression")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, html)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	result, err := cliResult("open", server.URL, "-n", "native-regression")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("open fixture: %v %v", result["code"], err)
 	}
 	sid, _ := result["sid"].(string)
 	if sid == "" {
 		t.Fatal("open did not return session")
 	}
-	t.Cleanup(func() { _, _ = cliResult("session", "close", "-s", sid) })
+	t.Cleanup(func() {
+		if _, err := cliResult("session", "close", "-s", sid); err != nil {
+			t.Errorf("close fixture: %v", err)
+		}
+	})
 	return sid
 }
 func cliResult(args ...string) (map[string]any, error) {
@@ -242,14 +251,11 @@ func cliResult(args ...string) (map[string]any, error) {
 		binary = "aget"
 	}
 	body, err := exec.Command(binary, args...).CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("aget command failed: %w", err)
-	}
 	var result map[string]any
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, err
+	if decodeErr := json.Unmarshal(body, &result); decodeErr != nil {
+		return nil, fmt.Errorf("aget exit %v, invalid JSON: %w", err, decodeErr)
 	}
-	return result, nil
+	return result, err
 }
 func snapshotElementsForHTML(t *testing.T, html string) []Element {
 	t.Helper()
@@ -270,15 +276,27 @@ func snapshotElementsForHTML(t *testing.T, html string) []Element {
 }
 func TestSelectMatchesVisibleTextAndRejectsMissingOption(t *testing.T) {
 	sid := cliFixture(t, `<select id="team"><option value="fe">Frontend</option><option value="be">Backend</option></select>`)
-	if _, err := cliResult("page", "select", "-s", sid, "--selector", "#team", "--value", "Backend"); err != nil {
+	if _, err := cliResult("page", "wait", "-s", sid, "--selector", "#team"); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := cliResult("page", "select", "-s", sid, "--selector", "#team", "--value", "Backend"); err != nil {
+		t.Fatalf("select failure: %v %v", err, got)
 	}
 	result, err := cliResult("page", "get", "value", "-s", sid, "--selector", "#team")
 	if err != nil || result["value"] != "be" {
 		t.Fatalf("selected value=%v err=%v", result["value"], err)
 	}
-	if _, err := cliResult("page", "select", "-s", sid, "--selector", "#team", "--value", "Missing"); err == nil {
-		t.Fatal("missing option accepted")
+	failed, err := cliResult("page", "select", "-s", sid, "--selector", "#team", "--value", "Missing")
+	message, _ := failed["message"].(string)
+	if err == nil || failed["code"] != "page_action_failed" || message != "select option not found" {
+		t.Fatalf("unexpected missing option diagnostic: %v", err)
+	}
+	if body, marshalErr := json.Marshal(failed); marshalErr != nil || strings.Contains(string(body), "Missing") {
+		t.Fatal("missing option value exposed in error response")
+	}
+	result, err = cliResult("page", "get", "value", "-s", sid, "--selector", "#team")
+	if err != nil || result["value"] != "be" {
+		t.Fatalf("failed select changed value: %v %v", result, err)
 	}
 }
 func TestFindResolvesSemanticLocators(t *testing.T) {
@@ -290,17 +308,29 @@ func TestFindResolvesSemanticLocators(t *testing.T) {
 	if _, err := cliResult("page", "find", "-s", sid, "--role", "textbox", "--name", "Email"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cliResult("page", "find", "-s", sid, "--role", "link", "--name", "Details"); err == nil {
-		t.Fatal("ambiguous link accepted")
+	if failed, err := cliResult("page", "find", "-s", sid, "--role", "link", "--name", "Details"); err == nil || failed["code"] != "locator_ambiguous" {
+		t.Fatalf("ambiguous link: %v %v", failed, err)
 	}
 	if _, err := cliResult("page", "find", "-s", sid, "--role", "link", "--name", "Details", "--nth", "2"); err != nil {
 		t.Fatal(err)
 	}
 }
 func TestClickDetectsOcclusion(t *testing.T) {
-	sid := cliFixture(t, `<button id="go">Submit</button><div style="position:fixed;inset:0;z-index:999">Overlay</div>`)
-	if _, err := cliResult("page", "click", "-s", sid, "--selector", "#go"); err == nil {
-		t.Fatal("occluded click accepted")
+	sid := cliFixture(t, `<!doctype html><title>untouched</title>
+<button id="visible" onclick="document.title='visible'">Visible</button><div style="height:200vh"></div>
+<button id="go" onclick="document.title='target'">Submit</button>
+<div style="position:fixed;inset:0;z-index:999" onclick="document.title='overlay'">Overlay</div>`)
+	if _, err := cliResult("page", "snapshot", "-s", sid); err != nil {
+		t.Fatal(err)
+	}
+	if failed, err := cliResult("page", "click", "-s", sid, "--selector", "#visible"); err == nil || failed["code"] != "element_occluded" {
+		t.Fatalf("visible occluded click: %v %v", failed, err)
+	}
+	if failed, err := cliResult("page", "click", "-s", sid, "--selector", "#go"); err == nil || failed["code"] != "element_occluded" {
+		t.Fatalf("occluded click: %v %v", failed, err)
+	}
+	if got, err := cliResult("page", "get", "title", "-s", sid); err != nil || got["value"] != "untouched" {
+		t.Fatalf("click affected document: %v %v", got, err)
 	}
 }
 func TestAnnotatedScreenshotCreatesAndCleansMarkers(t *testing.T) {

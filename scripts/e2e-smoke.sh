@@ -29,7 +29,10 @@ cat > "$SITE/labels.html" <<'HTML'
 HTML
 cat > "$SITE/index.html" <<'HTML'
 <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>aget smoke</title></head>
-<body><h1>smoke ready</h1><button id="b" type="button" onclick="document.getElementById('r').textContent='hit';this.replaceWith(this.cloneNode(true))">Go</button><div id="r"></div></body></html>
+<body><h1>smoke ready</h1><button id="b" type="button" onclick="document.getElementById('r').textContent='hit';this.replaceWith(this.cloneNode(true))">Go</button><div id="r"></div><script>
+if (location.pathname === "/second.html") localStorage.setItem("fixture", "saved");
+else if (localStorage.getItem("fixture") === "saved") document.getElementById("r").textContent = "storage restored";
+</script></body></html>
 HTML
 cp "$SITE/index.html" "$SITE/second.html"
 cat > "$SITE/find.html" <<'HTML'
@@ -117,6 +120,23 @@ OUT="$("$AGET" open "$URL/" -n smoke2 --profile smoke 2>&1)" || fail "reopen aft
 SID2="$(echo "$OUT" | json_field sid)"
 ACTIVE="$SID2"
 [ -n "$SID2" ] || fail "reopen returned no sid: $OUT"
+"$AGET" page wait -s "$SID2" --text "storage restored" >/dev/null || fail "profile storage missing after restart"
+# Make the next append fail on a real listener, then recover on the same SID.
+"$AGET" page network start -s "$SID2" >/dev/null || fail "start before write failure"
+LOG="$STATE/network/$SID2.jsonl"
+if [ -f "$LOG" ]; then mv "$LOG" "$ROOT/early.jsonl" || fail "move fixture log"; fi
+mkdir "$LOG" || fail "block log writes"
+"$AGET" page navigate -s "$SID2" --url "$URL/second.html" >/dev/null || fail "navigate with blocked log"
+"$AGET" page wait -s "$SID2" --text "smoke ready" >/dev/null || fail "fixture after write failure"
+OUT="$("$AGET" page network stop -s "$SID2" 2>&1)" && fail "capture silently lost data"
+[ "$(echo "$OUT" | json_field code)" = capture_incomplete ] || fail "missing capture_incomplete: $OUT"
+rmdir "$LOG" || fail "restore log destination"
+"$AGET" page network start -s "$SID2" >/dev/null || fail "restart after write failure"
+"$AGET" page navigate -s "$SID2" --url "$URL/?recovered=1" >/dev/null || fail "navigate after restart"
+"$AGET" page network stop -s "$SID2" >/dev/null || fail "stop after restart"
+OUT="$("$AGET" page network list -s "$SID2")" || fail "read after restart"
+echo "$OUT" | grep -Fq "$URL/?recovered=1" || fail "restart lost request"
+
 OUT="$("$AGET" profile delete smoke 2>&1)" && fail "deleted active profile"
 [ "$(echo "$OUT" | json_field code)" = profile_in_use ] || fail "missing profile protection"
 
@@ -149,7 +169,7 @@ TABS="$(echo "$OUT" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end
 [ "$TABS" -ge 1 ] || fail "mobile session has no page targets (emulation closed the tab)"
 
 OUT="$("$AGET" page js -s "$SID3" --expr 'window.innerWidth' 2>&1)" || fail "mobile js: $OUT"
-echo "$OUT" | grep -q '375' || fail "mobile viewport width is not 375: $OUT"
+[ "$(echo "$OUT" | json_field result)" = 375 ] || fail "mobile viewport width is not 375: $OUT"
 
 "$AGET" page navigate -s "$SID3" --url "$URL/find.html" >/dev/null || fail "navigate to find fixture"
 "$AGET" page wait -s "$SID3" --text Edit >/dev/null || fail "find fixture not ready"

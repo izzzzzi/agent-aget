@@ -401,6 +401,9 @@ func TestBatchPerStepConfirmDoesNotLeakToNextStep(t *testing.T) {
 	if errorPayload["code"] != "action_requires_confirmation" {
 		t.Fatalf("error = %#v, want action_requires_confirmation (confirm leaked?)", errorPayload)
 	}
+	if driver.clickCount != 1 {
+		t.Fatalf("click count = %d, want 1", driver.clickCount)
+	}
 	if driver.clicked != "#first" {
 		t.Fatalf("clicked = %q, want only #first", driver.clicked)
 	}

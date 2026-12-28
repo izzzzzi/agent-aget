@@ -15,20 +15,33 @@ import (
 	"time"
 )
 
+// Reuse the test executable. On macOS starting a freshly written script
+// can exceed the readiness deadline before it even creates the child.
+func TestMain(m *testing.M) {
+	path := os.Getenv("AGET_CHILD_PID_PATH")
+	if path == "" || len(os.Args) < 2 || !strings.HasPrefix(os.Args[1], "--remote-debugging-address=") {
+		os.Exit(m.Run())
+	}
+	child := exec.Command("sleep", "30")
+	if err := child.Start(); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(path, []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
+		_ = child.Process.Kill()
+		panic(err)
+	}
+	_ = child.Wait()
+}
+
 func TestStopKillsSpawnedChildProcess(t *testing.T) {
 	dir := t.TempDir()
-	exe := filepath.Join(dir, "fake-browser")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	childPIDPath := filepath.Join(dir, "child.pid")
 	helperLogPath := filepath.Join(dir, "helper.log")
 	t.Setenv("AGET_CHILD_PID_PATH", childPIDPath)
-	script := `#!/bin/sh
-sleep 30 &
-echo "$!" > "$AGET_CHILD_PID_PATH"
-wait
-`
-	if err := os.WriteFile(exe, []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
 
 	process, err := Launch(LaunchOptions{
 		BinaryPath:  exe,
@@ -42,9 +55,9 @@ wait
 
 	t.Cleanup(func() { _ = process.Stop() })
 	childPID := readChildPID(t, childPIDPath, helperLogPath)
-	t.Cleanup(func() {
-		_ = syscall.Kill(childPID, syscall.SIGKILL)
-	})
+	if !processExists(childPID) {
+		t.Fatal("child was not alive before Stop")
+	}
 
 	if err := process.Stop(); err != nil {
 		t.Fatal(err)

@@ -476,19 +476,19 @@ func (d *SessionDriver) Find(ctx context.Context, criteria FindCriteria) (string
 }
 
 func (d *SessionDriver) Click(ctx context.Context, selector string) error {
-	occluder, err := d.occludedBy(ctx, selector)
-	if err != nil {
-		return err
-	}
-	if occluder != "" {
-		return fmt.Errorf("%w: %s", ErrElementOccluded, occluder)
-	}
 	var coords []float64
 	if err := d.eval(ctx, clickPointExpr(selector), &coords); err != nil {
 		return err
 	}
 	if len(coords) < 2 {
 		return fmt.Errorf("click: element %s has no dimensions", selector)
+	}
+	occluder, err := d.occludedBy(ctx, selector)
+	if err != nil {
+		return err
+	}
+	if occluder != "" {
+		return fmt.Errorf("%w: %s", ErrElementOccluded, occluder)
 	}
 	return d.mouseClickAt(ctx, coords[0], coords[1])
 }
@@ -595,7 +595,14 @@ func (d *SessionDriver) sendKeys(ctx context.Context, text string) error {
 }
 
 func (d *SessionDriver) Select(ctx context.Context, selector, value string) error {
-	return d.eval(ctx, selectScript(selector, value), nil)
+	var selected bool
+	if err := d.eval(ctx, selectScript(selector, value), &selected); err != nil {
+		return err
+	}
+	if !selected {
+		return errors.New("select option not found")
+	}
+	return nil
 }
 
 func (d *SessionDriver) Is(ctx context.Context, selector, prop string) (bool, error) {

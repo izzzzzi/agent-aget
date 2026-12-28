@@ -92,7 +92,7 @@ func occlusionScript(selector string) string {
 }
 
 func selectScript(selector, value string) string {
-	return fmt.Sprintf(`(()=>{const e=document.querySelector(%q);if(!e||e.tagName!=='SELECT')throw new Error('not a select element');const wanted=%q;const options=Array.from(e.options);const option=options.find(o=>o.value===wanted)||options.find(o=>o.textContent.trim()===wanted);if(!option)throw new Error('select option not found: '+wanted);e.value=option.value;e.dispatchEvent(new Event('change',{bubbles:true}));e.dispatchEvent(new Event('input',{bubbles:true}));if(window.jQuery){try{window.jQuery(e).trigger('change');window.jQuery(e).trigger('change.select2')}catch(_){}}})()`, selector, value)
+	return fmt.Sprintf(`(()=>{const e=document.querySelector(%q);if(!e||e.tagName!=='SELECT')throw new Error('not a select element');const wanted=%q;const options=Array.from(e.options);const option=options.find(o=>o.value===wanted)||options.find(o=>o.textContent.trim()===wanted);if(!option)return false;e.value=option.value;e.dispatchEvent(new Event('change',{bubbles:true}));e.dispatchEvent(new Event('input',{bubbles:true}));if(window.jQuery){try{window.jQuery(e).trigger('change');window.jQuery(e).trigger('change.select2')}catch(_){}}return true;})()`, selector, value)
 }
 
 func checkScript(selector string, checked bool) string {

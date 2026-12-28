@@ -20,6 +20,7 @@
     "aget": "bin/aget.js"
   },
   "scripts": {
+    "test:mutations": "node scripts/test-mutations.js",
     "test": "node scripts/smoke-test.js && node scripts/release-contract-test.test.js",
     "postinstall": "node scripts/install.js",
     "check": "test -z \"$(gofmt -l .)\" && go vet ./... && go test ./... && npm run check:skills && npm run smoke && npm run test:release-contract && npm pack --dry-run",

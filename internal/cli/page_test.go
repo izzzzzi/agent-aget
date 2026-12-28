@@ -47,6 +47,28 @@ func TestResolveCleanModePrecedence(t *testing.T) {
 	}
 }
 
+func TestPageReadReturnsSelectedLines(t *testing.T) {
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	saveTestSession(t, "abc12345", "http://127.0.0.1:9222")
+	driver := &recordingDriver{state: cdp.PageState{URL: "https://example.test/data", Title: "Orders", Text: "first\nsecond"}}
+	defer replaceChromeDPDriverForTest(t, driver)()
+	out, stderr, err := executeForTest("page", "read", "-s", "abc12345", "--limit", "1", "--no-clean")
+	if err != nil || stderr != "" {
+		t.Fatalf("read failed: %v %s", err, stderr)
+	}
+	var got struct {
+		OK, Truncated bool
+		URL, Title    string
+		Text          []string
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.OK || !got.Truncated || got.URL != driver.state.URL || got.Title != "Orders" || len(got.Text) != 1 || got.Text[0] != "first" {
+		t.Fatalf("limited read mismatch: %+v", got)
+	}
+}
+
 func TestPageReadRequiresSID(t *testing.T) {
 	stdout, stderr, err := executeForTest("page", "read")
 	if err == nil {
@@ -825,6 +847,7 @@ type recordingDriver struct {
 	state             cdp.PageState
 	snapshot          cdp.SnapshotState
 	clicked           string
+	clickCount        int
 	typedSelector     string
 	typedText         string
 	filledSelector    string
@@ -870,11 +893,13 @@ func (d *recordingDriver) Find(_ context.Context, criteria cdp.FindCriteria) (st
 }
 
 func (d *recordingDriver) Click(_ context.Context, selector string) error {
+	d.clickCount++
 	d.clicked = selector
 	return nil
 }
 
 func (d *recordingDriver) ClickForce(_ context.Context, selector string) error {
+	d.clickCount++
 	d.clicked = selector
 	return nil
 }

@@ -237,3 +237,97 @@ func TestExportRecoveryAfterPartialWrite(t *testing.T) {
 		t.Fatal("pending journal not cleared")
 	}
 }
+
+func TestConcurrentCreateOnlyExport(t *testing.T) {
+	t.Setenv("AGET_ENCRYPTION_KEY", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.json")
+	type result struct {
+		value string
+		err   error
+	}
+	start := make(chan struct{})
+	done := make(chan result, 2)
+	for _, value := range []string{"first", "second"} {
+		go func() {
+			<-start
+			err := NewStore(path).SaveExport("work", []byte(value), []byte(value), true)
+			done <- result{value, err}
+		}()
+	}
+	close(start)
+	a, b := <-done, <-done
+	if a.err != nil {
+		a, b = b, a
+	}
+	if a.err != nil || !errors.Is(b.err, ErrExists) {
+		t.Fatalf("create-only outcomes: %v, %v", a.err, b.err)
+	}
+	records, err := NewStore(path).List()
+	if err != nil || len(records) != 1 || records[0].Name != "work" {
+		t.Fatalf("registry after restart: %v %v", records, err)
+	}
+	for _, ext := range []string{".storage", ".cookies"} {
+		got, err := ReadSidecar(filepath.Join(dir, "work"+ext))
+		if err != nil || string(got) != a.value {
+			t.Fatalf("%s overwritten by losing export: %q, %v", ext, got, err)
+		}
+	}
+}
+
+func TestExportRetriesAfterStorageWriteFails(t *testing.T) {
+	t.Setenv("AGET_ENCRYPTION_KEY", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.json")
+	storage := filepath.Join(dir, "work.storage")
+	// A directory at the storage destination makes the rename fail even as root.
+	if err := os.Mkdir(storage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePrivate(path+".pending", []byte(`{"Name":"work","Cookies":"bmV3","Storage":"bmV3"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(path).List(); err == nil {
+		t.Fatal("reported success while storage write was blocked")
+	}
+	if _, err := os.Stat(path + ".pending"); err != nil {
+		t.Fatalf("lost journal on failure: %v", err)
+	}
+	if err := os.Remove(storage); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		records, err := NewStore(path).List()
+		if err != nil || len(records) != 1 || records[0].Name != "work" {
+			t.Fatalf("retry: %v %v", records, err)
+		}
+	}
+	for _, ext := range []string{".storage", ".cookies"} {
+		data, err := ReadSidecar(filepath.Join(dir, "work"+ext))
+		if err != nil || string(data) != "new" {
+			t.Fatalf("retry %s: %q %v", ext, data, err)
+		}
+	}
+}
+
+func TestExportUpdatesExistingProfile(t *testing.T) {
+	t.Setenv("AGET_ENCRYPTION_KEY", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.json")
+	if err := NewStore(path).SaveExport("work", []byte("before"), []byte("old"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewStore(path).SaveExport("work", []byte("after"), []byte("updated"), false); err != nil {
+		t.Fatalf("update rejected: %v", err)
+	}
+	records, err := NewStore(path).List()
+	if err != nil || len(records) != 1 || records[0].Name != "work" {
+		t.Fatalf("updated registry: %v %v", records, err)
+	}
+	for ext, want := range map[string]string{".cookies": "after", ".storage": "updated"} {
+		data, err := ReadSidecar(filepath.Join(dir, "work"+ext))
+		if err != nil || string(data) != want {
+			t.Fatalf("stale %s after update: %v", ext, err)
+		}
+	}
+}

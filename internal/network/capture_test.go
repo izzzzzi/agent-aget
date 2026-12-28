@@ -29,6 +29,9 @@ func TestEncodedPostDataEntriesProduceRawBodyAndRedactedPresentation(t *testing.
 	if r == nil || r.RequestBody != strings.Join(parts, "") {
 		t.Fatal("capture did not decode and join POST entries")
 	}
+	if r.Method != "POST" || r.Status != 200 || r.URL != "https://example.test/api" {
+		t.Fatalf("capture mismatch: %s %s status=%d", r.Method, r.URL, r.Status)
+	}
 	data, _ := json.Marshal(Redacted(r))
 	if strings.Contains(string(data), "synthetic-private-value") {
 		t.Fatal("captured JSON credential leaked")

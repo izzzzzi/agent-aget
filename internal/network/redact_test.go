@@ -60,3 +60,15 @@ func TestMultipartRedactionFailsClosed(t *testing.T) {
 		t.Fatal("raw body changed")
 	}
 }
+
+func TestRedactionPreservesNumericValues(t *testing.T) {
+	const body = `{"amount":123456789012345.67,"id":9007199254740993,"token":"private-test"}`
+	got := Redacted(&Request{RequestBody: body})
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(got.RequestBody), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["amount"]) != "123456789012345.67" || string(fields["id"]) != "9007199254740993" || string(fields["token"]) != `"[REDACTED]"` {
+		t.Fatalf("redaction changed amount or id: %s", got.RequestBody)
+	}
+}

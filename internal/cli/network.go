@@ -13,6 +13,7 @@ import (
 
 	"github.com/izzzzzi/agent-aget/internal/ids"
 	"github.com/izzzzzi/agent-aget/internal/network"
+	"github.com/izzzzzi/agent-aget/internal/response"
 	"github.com/izzzzzi/agent-aget/internal/state"
 	"github.com/spf13/cobra"
 )
@@ -318,7 +319,7 @@ func newNetworkGetCommand() *cobra.Command {
 			bodyPreview := req.ResponseBody
 			truncated := false
 			if !fullBody && len(bodyPreview) > 1000 {
-				bodyPreview = bodyPreview[:1000] + "..."
+				bodyPreview = response.PrefixBytes(bodyPreview, 1000) + "..."
 				truncated = true
 			}
 

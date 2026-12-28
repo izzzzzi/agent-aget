@@ -89,7 +89,7 @@ func MarshalLimited(v any, maxBytes int) ([]byte, error) {
 			return nil, fmt.Errorf("max-output metadata exceeds byte budget")
 		}
 		if value, ok := envelope[largestKey].(string); ok {
-			envelope[largestKey] = prefixBytes(value, len(value)/2)
+			envelope[largestKey] = PrefixBytes(value, len(value)/2)
 		} else {
 			envelope[largestKey] = "[truncated]"
 		}
@@ -119,13 +119,17 @@ func MarshalLimited(v any, maxBytes int) ([]byte, error) {
 		end += width
 		remaining -= cost
 	}
-	// end < maxBytes < len(body). Include the next byte for prefixBytes'
+	// end < maxBytes < len(body). Include the next byte for PrefixBytes'
 	// boundary check in case it is a stray UTF-8 continuation byte.
-	envelope["preview"] = prefixBytes(string(body[:end+1]), end)
+	envelope["preview"] = PrefixBytes(string(body[:end+1]), end)
 	return Marshal(envelope)
 }
 
-func prefixBytes(value string, limit int) string {
+// PrefixBytes returns at most limit bytes without splitting a UTF-8 rune.
+func PrefixBytes(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	if len(value) <= limit {
 		return value
 	}

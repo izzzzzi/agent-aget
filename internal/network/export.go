@@ -2,6 +2,7 @@ package network
 
 import (
 	"encoding/json"
+	"io"
 	"net/url"
 	"sort"
 	"strings"
@@ -70,7 +71,9 @@ func redactBody(body, contentType string) string {
 		return redacted
 	}
 	var v any
-	if json.Unmarshal([]byte(body), &v) == nil {
+	decoder := json.NewDecoder(strings.NewReader(body))
+	decoder.UseNumber()
+	if decoder.Decode(&v) == nil && decoder.Decode(&struct{}{}) == io.EOF {
 		data, _ := json.Marshal(redactJSON(v))
 		return string(data)
 	}
