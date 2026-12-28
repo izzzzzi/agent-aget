@@ -84,14 +84,7 @@ func TestOpenReturnsCommandMapAndSessionName(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if got.Browser.PID > 0 {
-			if process, err := os.FindProcess(got.Browser.PID); err == nil {
-				_ = process.Kill()
-				_, _ = process.Wait()
-			}
-		}
-	})
+	t.Cleanup(func() { killFakeBrowser(t, got.Browser.PID) })
 
 	if !got.OK {
 		t.Fatalf("ok = false")
@@ -158,20 +151,30 @@ func TestOpenWaitsForPageBeforeReturning(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if got.Browser.PID > 0 {
-			if process, err := os.FindProcess(got.Browser.PID); err == nil {
-				_ = process.Kill()
-				_, _ = process.Wait()
-			}
-		}
-	})
+	t.Cleanup(func() { killFakeBrowser(t, got.Browser.PID) })
 
 	if gotDebugURL == "" {
 		t.Fatal("open did not wait for browser page readiness")
 	}
 	if gotURL != "https://example.com/docs" {
 		t.Fatalf("wait URL = %q, want https://example.com/docs", gotURL)
+	}
+}
+
+func TestOpenReportsBrowserExitBeforeReadinessDeadline(t *testing.T) {
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	// The test executable rejects Chromium flags and exits with status 2.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, err := executeForTest("open", "https://example.test/", "--browser-path", exe)
+	if err == nil || out != "" {
+		t.Fatal("expected browser launch failure")
+	}
+	assertErrorCodeJSON(t, stderr, "browser_launch_failed")
+	if !strings.Contains(stderr, "exit status 2") || !strings.Contains(stderr, "browser_log_tail") {
+		t.Fatalf("missing browser exit or diagnostics: %s", stderr)
 	}
 }
 
@@ -204,14 +207,7 @@ func TestOpenGivesManagedBrowserEnoughTimeToBecomeReady(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if got.Browser.PID > 0 {
-			if process, err := os.FindProcess(got.Browser.PID); err == nil {
-				_ = process.Kill()
-				_, _ = process.Wait()
-			}
-		}
-	})
+	t.Cleanup(func() { killFakeBrowser(t, got.Browser.PID) })
 
 	if !gotTimeout {
 		t.Fatal("open readiness timeout is too short for managed browser cold starts")
@@ -227,6 +223,21 @@ func writeFakeBrowser(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return exe
+}
+
+func killFakeBrowser(t *testing.T, pid int) {
+	t.Helper()
+	if pid <= 0 {
+		t.Fatal("missing fake browser PID")
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Release() // The launcher owns Wait.
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func testProfileOpen(t *testing.T, launch func(browser.LaunchOptions) (*browser.Process, error)) (string, string, error) {
@@ -362,13 +373,19 @@ func TestProfileCrashGCAndReopen(t *testing.T) {
 	t.Setenv("AGET_STATE_DIR", t.TempDir())
 	path := writeFakeBrowser(t)
 	defer replaceOpenPageWaiterForTest(t, func(context.Context, string, string) error { return nil })()
-	if _, stderr, err := executeForTest("profile", "create", "work"); err != nil {
+	if _, stderr, err := executeForTest("profile", "create", "research"); err != nil {
 		t.Fatal(stderr)
 	}
-	open := func() (string, string, error) {
-		return executeForTest("open", "https://example.com", "--browser-path", path, "--profile", "work")
-	}
-	out, stderr, err := open()
+	exited := make(chan struct{})
+	out, stderr, err := testProfileOpen(t, func(opts browser.LaunchOptions) (*browser.Process, error) {
+		opts.BinaryPath = path
+		notify := opts.OnExitError
+		opts.OnExitError = func(err error) {
+			notify(err)
+			close(exited)
+		}
+		return browser.Launch(opts)
+	})
 	if err != nil {
 		t.Fatal(stderr)
 	}
@@ -379,20 +396,16 @@ func TestProfileCrashGCAndReopen(t *testing.T) {
 	if err = json.Unmarshal([]byte(out), &rec); err != nil || rec.Browser.PID <= 0 {
 		t.Fatal("invalid fixture")
 	}
-	p, err := os.FindProcess(rec.Browser.PID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = p.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = p.Wait(); err != nil {
-		t.Fatal(err)
+	killFakeBrowser(t, rec.Browser.PID)
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("launcher did not report browser exit")
 	}
 	if _, stderr, err = executeForTest("session", "gc"); err != nil {
 		t.Fatal(stderr)
 	}
-	out, stderr, err = open()
+	out, stderr, err = executeForTest("open", "https://example.com", "--browser-path", path, "--profile", "research")
 	if err != nil {
 		t.Fatal(stderr)
 	}
