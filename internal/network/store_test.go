@@ -307,3 +307,32 @@ func TestWriterReplayAndRecovery(t *testing.T) {
 		t.Fatal("write error ignored")
 	}
 }
+
+func TestReadRequestMatchesFullReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "network.jsonl")
+	rows := []string{
+		`{"url":"https://example.test/one","iD" : 1}`,
+		`{"id":11,"response_body":"` + strings.Repeat("x", 1<<20) + `"}`,
+		`{"id":1,"update":"response","body":"torn`,
+		`{"id":11,"\u0069\u0064":1,"update":"response","body":"late"}`,
+		`{"id":1,"ID":11,"update":"request","body":"{\"id\":1}"}`,
+		`{"body":"posted","update":"request","id":` + "\t1}",
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(rows, "\r\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	all := NewStore(path)
+	one := all.Get(1)
+	if all.Err() != nil || all.Len() != 2 || one == nil || one.ResponseBody != "late" || one.RequestBody != "posted" {
+		t.Fatal("incomplete replay", all.Err())
+	}
+	for _, id := range []int{1, 11, 99} {
+		got, err := ReadRequest(path, id)
+		if err != nil || !reflect.DeepEqual(got, all.Get(id)) {
+			t.Fatalf("single request differs from full replay for ID %d: %v", id, err)
+		}
+	}
+	if _, err := ReadRequest(filepath.Dir(path), 1); err == nil {
+		t.Fatal("ignored read error")
+	}
+}

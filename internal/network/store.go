@@ -9,8 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"math"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -77,19 +78,41 @@ func load(path string, only int, summary bool) *Store {
 		return s
 	}
 	defer f.Close()
-	reader := bufio.NewReader(f)
-	for {
-		data, err := reader.ReadBytes('\n')
-		if err != nil && err != io.EOF {
-			s.err = err
-			return s
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(nil, math.MaxInt)
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		n, line, err := bufio.ScanLines(data, atEOF)
+		if n > 0 {
+			s.needsNewline = data[n-1] != '\n'
 		}
-		if len(data) > 0 {
-			s.needsNewline = data[len(data)-1] != '\n'
+		return n, line, err
+	})
+	id := []byte(strconv.Itoa(only))
+	for scanner.Scan() {
+		data := scanner.Bytes()
+		if only <= 0 || mayContainID(data, id) {
 			s.replay(data, only, summary)
 		}
-		if err == io.EOF {
-			return s
+	}
+	s.err = scanner.Err()
+	return s
+}
+
+// Only rule out impossible integer values. replay checks the key, ID and JSON.
+func mayContainID(data, id []byte) bool {
+	for {
+		i := bytes.IndexByte(data, ':')
+		if i < 0 {
+			return false
+		}
+		// Quoted keys inside a captured JSON body have escaped closing quotes.
+		if i >= 2 && data[i-2] == '\\' && data[i-1] == '"' {
+			data = data[i+1:]
+			continue
+		}
+		data = bytes.TrimSpace(data[i+1:])
+		if tail, ok := bytes.CutPrefix(data, id); ok && (len(tail) == 0 || tail[0] < '0' || tail[0] > '9') {
+			return true
 		}
 	}
 }

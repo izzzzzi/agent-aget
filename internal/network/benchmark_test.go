@@ -29,3 +29,24 @@ func BenchmarkCaptureLog(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkReadRequest(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "network.jsonl")
+	writer := NewWriter(path)
+	body := "[" + strings.Repeat(`{"id":1,"name":"record"},`, 5000) + "{}]"
+	for range 128 {
+		r := &Request{URL: "https://example.test/", Method: "GET", Status: 200}
+		if err := writer.Append(r); err != nil {
+			b.Fatal(err)
+		}
+		if err := writer.UpdateResponseBody(r.ID, body, 15); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for b.Loop() {
+		r, err := ReadRequest(path, 1)
+		if err != nil || r == nil || r.ResponseBody != body {
+			b.Fatal("bad replay", err)
+		}
+	}
+}
