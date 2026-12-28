@@ -270,6 +270,39 @@ func index(s, sub string) int {
 	return -1
 }
 
+func TestCaptureMetadataMatchesFullReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "network.jsonl")
+	rows := []string{
+		`{"id":7,"url":"https://example.test/first"}`,
+		`{"id":7,"update":"response","body":"` + strings.Repeat("x", 1<<20) + `","duration_ms":42}`,
+		`{"id":7,"update":"request","body":"{\"ID\":123,\"update\":\"\"}"}`,
+		`{"id":91,"update":"response","body":"torn`,
+		`{"id":9,"status":"invalid"}`,
+		`{"id":2}`,
+		`{"id":2,"update":"response","body":"overridden", "\u0075PdAtE":""}`,
+	}
+	for _, tail := range []string{
+		`{"id":41,"update":"response","body":"orphan"}`,
+		`{"id":7,"update":"request","body":"", "I\u0044":41}`,
+	} {
+		if err := os.WriteFile(path, []byte(strings.Join(append(rows, tail), "\r\n")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		full := NewStore(path)
+		got, err := CountRequests(path)
+		if err != nil || full.Err() != nil || got != 3 || got != full.Len() {
+			t.Fatalf("count=%d full=%d err=%v/%v", got, full.Len(), err, full.Err())
+		}
+		next := new(Request)
+		if err := NewWriter(path).Append(next); err != nil || next.ID != 42 || next.ID != full.nextID || Summaries(path).Len() != got+1 {
+			t.Fatalf("append after %s: id=%d err=%v", tail, next.ID, err)
+		}
+	}
+	if _, err := CountRequests(filepath.Dir(path)); err == nil {
+		t.Fatal("ignored read error")
+	}
+}
+
 func TestWriterReplayAndRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "network.jsonl")
 	if err := os.WriteFile(path, []byte(`{"id":5,"url":"https://example.test"}`), 0600); err != nil {
