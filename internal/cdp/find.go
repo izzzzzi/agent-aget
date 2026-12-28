@@ -129,11 +129,10 @@ func findScript(specJSON string) string {
 	    return true;
 	  });
 
-	  // When matching by text/name without a role, prefer leaf-most elements so
-	  // we don't select a wrapping container that also "contains" the text.
 	  let candidates = matched;
 	  if ((spec.text || spec.name) && !spec.role && !spec.testid) {
-	    candidates = matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
+	    // In document order, a match with matching descendants is followed by one of them.
+	    candidates = matched.filter((el, i) => i + 1 === matched.length || !el.contains(matched[i + 1]));
 	  }
 
 	  const total = candidates.length;
