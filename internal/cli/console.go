@@ -86,17 +86,13 @@ func consoleAction(action string) *cobra.Command {
 				return err
 			}
 			pid := child.Process.Pid
-			_ = child.Process.Release()
-			if err = os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0600); err != nil {
-				killListener(pid)
+			started, err := registerListener(child, pidPath, strconv.Itoa(pid), ready)
+			if err != nil {
 				return err
 			}
-			if !waitForListenerReady(ready, pid, 5*time.Second) {
-				killListener(pid)
-				_ = os.Remove(pidPath)
+			if !started {
 				return writeError(cmd, "console_failed", "native console listener did not become ready; restart diagnostics or use a compatible browser", nil)
 			}
-			_ = os.Remove(ready)
 			mode, _ := os.ReadFile(modePath)
 			return writeJSON(cmd, map[string]any{"ok": true, "sid": sid, "state": "capturing", "pid": pid, "path": path, "capture_mode": string(mode)})
 		case "stop":

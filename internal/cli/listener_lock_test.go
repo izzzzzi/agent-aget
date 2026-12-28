@@ -56,10 +56,26 @@ func TestListenerTransitionsSerializeAndCleanupChecksOwner(t *testing.T) {
 func TestListenerReadinessMatchesPID(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ready")
 	os.WriteFile(path, []byte("222"), 0600)
-	if waitForListenerReady(path, 111, 10*time.Millisecond) {
+	if waitForListenerReady(path, 111, nil, 10*time.Millisecond) {
 		t.Fatal("accepted another listener's readiness")
 	}
-	if !waitForListenerReady(path, 222, 10*time.Millisecond) {
+	if !waitForListenerReady(path, 222, nil, 10*time.Millisecond) {
 		t.Fatal("rejected matching readiness")
+	}
+}
+
+func TestListenerReadinessStopsOnExit(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	exited := make(chan struct{})
+	close(exited)
+	start := time.Now()
+	if waitForListenerReady(ready, 222, exited, 5*time.Second) || time.Since(start) >= 5*time.Second {
+		t.Fatal("did not stop waiting when the listener exited")
+	}
+	if err := os.WriteFile(ready, []byte("222"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if waitForListenerReady(ready, 222, exited, 5*time.Second) {
+		t.Fatal("accepted a matching marker from a dead listener")
 	}
 }
