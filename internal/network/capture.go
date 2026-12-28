@@ -120,6 +120,21 @@ func (c *Capturer) Stop() {
 	}
 }
 
+func decodePostData(entries []*network.PostDataEntry) (string, bool) {
+	var body []byte
+	for _, entry := range entries {
+		if entry == nil {
+			return "", false
+		}
+		var err error
+		body, err = base64.StdEncoding.AppendDecode(body, []byte(entry.Bytes))
+		if err != nil {
+			return "", false
+		}
+	}
+	return string(body), len(entries) > 0
+}
+
 func (c *Capturer) handleEvent(ev interface{}) {
 	switch e := ev.(type) {
 	case *network.EventRequestWillBeSent:
@@ -132,24 +147,7 @@ func (c *Capturer) handleEvent(ev interface{}) {
 				headers[k] = fmt.Sprintf("%v", v)
 			}
 		}
-		postData := ""
-		decodedComplete := true
-		if len(e.Request.PostDataEntries) > 0 {
-			for _, entry := range e.Request.PostDataEntries {
-				if entry == nil {
-					decodedComplete = false
-					postData = ""
-					break
-				}
-				data, err := base64.StdEncoding.DecodeString(entry.Bytes)
-				if err != nil {
-					decodedComplete = false
-					postData = ""
-					break
-				}
-				postData += string(data)
-			}
-		}
+		postData, decodedComplete := decodePostData(e.Request.PostDataEntries)
 		c.mu.Lock()
 		p := &pendingRequest{
 			URL:       e.Request.URL,
@@ -160,7 +158,7 @@ func (c *Capturer) handleEvent(ev interface{}) {
 		}
 		c.pending[string(e.RequestID)] = p
 		c.mu.Unlock()
-		if c.fetchPostData != nil && e.Request.HasPostData && (len(e.Request.PostDataEntries) == 0 || !decodedComplete) {
+		if c.fetchPostData != nil && e.Request.HasPostData && !decodedComplete {
 			id := e.RequestID
 			c.submit(func() {
 				body, err := c.fetchPostData(id)
