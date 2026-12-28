@@ -99,23 +99,29 @@ func MarshalLimited(v any, maxBytes int) ([]byte, error) {
 		}
 	}
 
-	// Search the encoded size rather than slicing serialized JSON. Rune-boundary
-	// prefixes preserve UTF-8; JSON escaping and the newline count toward the cap.
-	low, high := 0, len(body)-1
-	for low < high {
-		mid := low + (high-low+1)/2
-		envelope["preview"] = prefixBytes(string(body[:len(body)-1]), mid)
-		candidate, err := Marshal(envelope)
-		if err != nil {
-			return nil, err
+	// base includes the empty preview's quotes and the newline. Marshal has
+	// already escaped control bytes, HTML and Unicode line separators in body.
+	remaining := maxBytes - len(base)
+	end := 0
+	for remaining > 0 {
+		r, width := utf8.DecodeRune(body[end:])
+		cost := width
+		switch {
+		case r == '"' || r == '\\':
+			cost++
+		case r == utf8.RuneError && width == 1:
+			// RawMessage can carry invalid UTF-8, escaped by the outer Marshal.
+			cost = len(`\ufffd`)
 		}
-		if len(candidate) <= maxBytes {
-			low = mid
-		} else {
-			high = mid - 1
+		if cost > remaining {
+			break
 		}
+		end += width
+		remaining -= cost
 	}
-	envelope["preview"] = prefixBytes(string(body[:len(body)-1]), low)
+	// end < maxBytes < len(body). Include the next byte for prefixBytes'
+	// boundary check in case it is a stray UTF-8 continuation byte.
+	envelope["preview"] = prefixBytes(string(body[:end+1]), end)
 	return Marshal(envelope)
 }
 

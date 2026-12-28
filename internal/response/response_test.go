@@ -1,9 +1,11 @@
 package response
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestMarshalAppendsNewline(t *testing.T) {
@@ -82,6 +84,42 @@ func TestMarshalLimitedBoundsValidJSON(t *testing.T) {
 			if len(full) > budget && (got["output_truncated"] != true || got["original_bytes"] != float64(len(full))) {
 				t.Fatalf("missing truncation metadata: %v", got)
 			}
+		}
+	}
+}
+
+func TestMarshalLimitedLongestPreview(t *testing.T) {
+	const budget = 256
+	for _, text := range []string{"界🙂�", `\"\\/\n\t\u0000`, "<>&\u2028\u2029", "\xff", "a\x80"} {
+		value := map[string]any{
+			"data":  json.RawMessage(`"` + strings.Repeat(text, 300) + `"`),
+			"error": map[string]any{"code": "invalid_args"}, "failed_index": 2, "ok": false,
+		}
+		full, err := Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Let encoding/json size each possible prefix independently.
+		var want []byte
+		for end := 0; end <= budget; end++ {
+			if !utf8.RuneStart(full[end]) {
+				continue
+			}
+			candidate, err := Marshal(map[string]any{
+				"output_truncated": true, "original_bytes": len(full), "preview": string(full[:end]),
+				"code": "invalid_args", "failed_index": 2, "ok": false,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(candidate) > budget {
+				break
+			}
+			want = candidate
+		}
+		got, err := MarshalLimited(value, budget)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("text %q: got %q, %v, want %q", text, got, err, want)
 		}
 	}
 }
