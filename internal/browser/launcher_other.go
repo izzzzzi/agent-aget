@@ -9,9 +9,9 @@ import (
 
 func configureCommand(cmd *exec.Cmd) {}
 
-func stopCommand(cmd *exec.Cmd) error {
-	err := cmd.Process.Kill()
-	_ = cmd.Wait()
+func stopCommand(process *os.Process, done <-chan struct{}) error {
+	err := process.Kill()
+	<-done
 	return err
 }
 

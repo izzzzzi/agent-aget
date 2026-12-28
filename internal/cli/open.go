@@ -239,7 +239,10 @@ func newOpenCommand(launch func(browser.LaunchOptions) (*browser.Process, error)
 					}
 				}
 			}()
+			launchCtx, launchFailed := context.WithCancelCause(context.Background())
+			defer launchFailed(nil)
 			process, err = launch(browser.LaunchOptions{
+				OnExitError:  launchFailed,
 				BinaryPath:   resolved.Path,
 				BrowserName:  resolved.Browser,
 				URL:          url,
@@ -260,15 +263,20 @@ func newOpenCommand(launch func(browser.LaunchOptions) (*browser.Process, error)
 			}
 
 			// Wait for the page to be ready first (browser auto-navigates to URL)
-			readyCtx, readyCancel := context.WithTimeout(context.Background(), openPageReadyTimeout)
-			if err := waitForOpenPage(readyCtx, process.DebugURL, url); err != nil {
-				readyCancel()
-				return writeError(cmd, "browser_launch_failed", err.Error(), browserFailureDetails(process.DebugURL, browserLog))
+			readyCtx, readyCancel := context.WithTimeout(launchCtx, openPageReadyTimeout)
+			var targetID string
+			if err = waitForOpenPage(readyCtx, process.DebugURL, url); err == nil {
+				targetID, err = resolveOpenTarget(readyCtx, process.DebugURL, url)
+				if err != nil {
+					err = fmt.Errorf("could not pin opened page: %w", err)
+				}
 			}
-			targetID, err := resolveOpenTarget(readyCtx, process.DebugURL, url)
+			if readyCtx.Err() == context.Canceled {
+				err = fmt.Errorf("browser exited before the page was ready: %w", context.Cause(readyCtx))
+			}
 			readyCancel()
 			if err != nil {
-				return writeError(cmd, "browser_launch_failed", "could not pin opened page: "+err.Error(), browserFailureDetails(process.DebugURL, browserLog))
+				return writeError(cmd, "browser_launch_failed", err.Error(), browserFailureDetails(process.DebugURL, browserLog))
 			}
 
 			// Apply device emulation (viewport scale, user-agent, touch) and reload

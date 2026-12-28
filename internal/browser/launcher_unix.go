@@ -59,24 +59,18 @@ func sweepProcessGroup(pid int) {
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }
 
-func stopCommand(cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
-		return nil
-	}
-	pid := cmd.Process.Pid
-	termErr := syscall.Kill(pid, syscall.SIGTERM)
+func stopCommand(process *os.Process, done <-chan struct{}) error {
+	termErr := process.Signal(syscall.SIGTERM)
 
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
 	select {
 	case <-done:
 	case <-time.After(gracefulStopTimeout):
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+		_ = process.Kill()
 		<-done
 	}
-	sweepProcessGroup(pid)
-	if errors.Is(termErr, syscall.ESRCH) {
-		return os.ErrProcessDone
+	// A live leader after Wait belongs to a reused PID.
+	if !processAlive(process.Pid) {
+		sweepProcessGroup(process.Pid)
 	}
 	return termErr
 }

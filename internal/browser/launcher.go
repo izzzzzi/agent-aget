@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 type LaunchOptions struct {
@@ -30,12 +31,14 @@ type LaunchOptions struct {
 	// StderrPath optionally captures browser stdout/stderr into a log file so
 	// launch failures (for example license-seat denials) stay diagnosable.
 	StderrPath string
+	// A successful launcher may hand off to a browser that is still starting.
+	OnExitError func(error)
 }
 
 type Process struct {
 	PID      int
 	DebugURL string
-	cmd      *exec.Cmd
+	stop     func() error
 }
 
 func FindFreePort() (int, error) {
@@ -76,18 +79,27 @@ func Launch(options LaunchOptions) (*Process, error) {
 		return nil, err
 	}
 
+	done := make(chan struct{})
+	onExitError := options.OnExitError
+	go func() {
+		err := cmd.Wait()
+		close(done)
+		if err != nil && onExitError != nil {
+			onExitError(err)
+		}
+	}()
 	return &Process{
 		PID:      cmd.Process.Pid,
 		DebugURL: fmt.Sprintf("http://127.0.0.1:%d", options.Port),
-		cmd:      cmd,
+		stop:     sync.OnceValue(func() error { return stopCommand(cmd.Process, done) }),
 	}, nil
 }
 
 func (p *Process) Stop() error {
-	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+	if p == nil || p.stop == nil {
 		return nil
 	}
-	return stopCommand(p.cmd)
+	return p.stop()
 }
 
 func StopPID(pid int) error {

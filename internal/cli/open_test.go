@@ -175,6 +175,23 @@ func TestOpenWaitsForPageBeforeReturning(t *testing.T) {
 	}
 }
 
+func TestOpenReportsBrowserExitBeforeReadinessDeadline(t *testing.T) {
+	t.Setenv("AGET_STATE_DIR", t.TempDir())
+	// The test executable rejects Chromium flags and exits with status 2.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, err := executeForTest("open", "https://example.test/", "--browser-path", exe)
+	if err == nil || out != "" {
+		t.Fatal("expected browser launch failure")
+	}
+	assertErrorCodeJSON(t, stderr, "browser_launch_failed")
+	if !strings.Contains(stderr, "exit status 2") || !strings.Contains(stderr, "browser_log_tail") {
+		t.Fatalf("missing browser exit or diagnostics: %s", stderr)
+	}
+}
+
 func TestOpenGivesManagedBrowserEnoughTimeToBecomeReady(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake executable is not portable to windows")

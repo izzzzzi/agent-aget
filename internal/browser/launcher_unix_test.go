@@ -40,11 +40,7 @@ wait
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() {
-		if process.cmd.ProcessState == nil {
-			_ = process.Stop()
-		}
-	})
+	t.Cleanup(func() { _ = process.Stop() })
 	childPID := readChildPID(t, childPIDPath, helperLogPath)
 	t.Cleanup(func() {
 		_ = syscall.Kill(childPID, syscall.SIGKILL)
