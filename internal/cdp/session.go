@@ -405,7 +405,7 @@ func (d *SessionDriver) poll(ctx context.Context, expression string, timeout tim
 	}
 }
 
-func (d *SessionDriver) Read(ctx context.Context) (PageState, error) {
+func (d *SessionDriver) Read(ctx context.Context, lineLimit int) (PageState, error) {
 	var state PageState
 	_ = d.poll(ctx, readableBodyExpr(), 5*time.Second)
 	if err := d.evalRetry(ctx, `location.href`, &state.URL); err != nil {
@@ -414,7 +414,7 @@ func (d *SessionDriver) Read(ctx context.Context) (PageState, error) {
 	if err := d.evalRetry(ctx, `document.title`, &state.Title); err != nil {
 		return PageState{}, err
 	}
-	if err := d.evalRetry(ctx, bodyTextExpr(), &state.Text); err != nil {
+	if err := d.evalRetry(ctx, bodyTextExpr(lineLimit), &state.Text); err != nil {
 		return PageState{}, err
 	}
 	return state, nil

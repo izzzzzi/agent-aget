@@ -181,7 +181,16 @@ func (s *Service) checkPolicy(ctx context.Context, action, targetURL string) err
 }
 
 func (s *Service) Read(ctx context.Context, options ReadOptions) (ReadResult, error) {
-	state, err := s.driver.Read(ctx)
+	limit := options.Limit
+	if limit <= 0 {
+		limit = 80
+	}
+	readLimit := limit
+	if options.Clean {
+		// Cleaning and its dropped count depend on the entire page.
+		readLimit = 0
+	}
+	state, err := s.driver.Read(ctx, readLimit)
 	if err != nil {
 		return ReadResult{}, err
 	}
@@ -191,11 +200,6 @@ func (s *Service) Read(ctx context.Context, options ReadOptions) (ReadResult, er
 	dropped := 0
 	if options.Clean {
 		lines, dropped = clean.Extract(lines)
-	}
-
-	limit := options.Limit
-	if limit <= 0 {
-		limit = 80
 	}
 
 	truncated := false

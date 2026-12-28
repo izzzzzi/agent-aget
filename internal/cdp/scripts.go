@@ -6,11 +6,24 @@ import (
 )
 
 func readableBodyExpr() string {
-	return `document.body && document.body.innerText && document.body.innerText.trim().length > 0`
+	return `(text => text && text.trim().length > 0)(document.body && document.body.innerText)`
 }
 
-func bodyTextExpr() string {
-	return `document.body ? document.body.innerText : ""`
+func bodyTextExpr(lineLimit int) string {
+	const body = `document.body ? document.body.innerText : ""`
+	if lineLimit <= 0 {
+		return body
+	}
+	// Match compactLines: split only on LF and use Unicode White_Space
+	// (unlike JS trim). Keep one extra nonblank line for the truncated flag.
+	return fmt.Sprintf(`(()=>{
+		const text = %s;
+		let count = 0;
+		for (const line of text.matchAll(/\P{White_Space}[^\n]*/gu)) {
+			if (++count > %d) return text.slice(0, line.index + line[0].length);
+		}
+		return text;
+	})()`, body, lineLimit)
 }
 
 func readyStateExpr() string {

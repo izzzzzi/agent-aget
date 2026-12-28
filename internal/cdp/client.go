@@ -44,7 +44,8 @@ type GetOptions struct {
 
 type Driver interface {
 	MatchesRef(context.Context, string, string) (bool, error)
-	Read(ctx context.Context) (PageState, error)
+	// Read includes one extra nonblank line to detect truncation. Zero reads the entire body.
+	Read(ctx context.Context, lineLimit int) (PageState, error)
 	Snapshot(ctx context.Context) (SnapshotState, error)
 	Find(ctx context.Context, criteria FindCriteria) (string, error)
 	Click(ctx context.Context, selector string) error
