@@ -422,7 +422,7 @@ func (d *SessionDriver) Read(ctx context.Context) (PageState, error) {
 
 func (d *SessionDriver) Snapshot(ctx context.Context) (SnapshotState, error) {
 	var state SnapshotState
-	_ = d.poll(ctx, readableBodyExpr(), 5*time.Second)
+	_ = d.poll(ctx, snapshotReadyExpr(), 5*time.Second)
 	var raw string
 	if err := d.evalRetry(ctx, snapshotScript(""), &raw); err != nil {
 		return SnapshotState{}, err
