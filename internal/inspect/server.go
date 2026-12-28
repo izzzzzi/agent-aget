@@ -117,15 +117,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 
-	// prevSig is the exact state signature of the last sent event; empty
-	// means nothing sent yet, so the first tick always emits.
 	prevSig := ""
 	first := true
 
 	send := func() {
+		if r.Context().Err() != nil {
+			return
+		}
 		records, err := s.sessions.List()
 		if err != nil {
 			return
@@ -137,6 +136,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		first = false
 		prevSig = sig
 
+		if records == nil {
+			records = []session.Record{}
+		}
 		data, _ := json.Marshal(map[string]any{
 			"sessions": records,
 			"time":     time.Now().UTC(),
@@ -145,6 +147,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
+	send()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
