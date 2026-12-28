@@ -10,8 +10,6 @@ import (
 
 	"github.com/izzzzzi/agent-aget/internal/cdp"
 	"github.com/izzzzzi/agent-aget/internal/page"
-	"github.com/izzzzzi/agent-aget/internal/policy"
-
 	"github.com/izzzzzi/agent-aget/internal/snapshot"
 	"github.com/izzzzzi/agent-aget/internal/state"
 	"github.com/spf13/cobra"
@@ -144,25 +142,12 @@ func newPDFCommand() *cobra.Command {
 	return cmd
 }
 
-func authorizeArtifactClick(ctx context.Context, driver cdp.Driver, confirmed bool) error {
+func resolveDownloadTarget(ctx context.Context, svc *page.Service, target page.ActionTarget, confirmed bool) (string, error) {
 	p, err := loadPolicy()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if p == nil || !p.IsLoaded() {
-		return nil
-	}
-	state, err := driver.Read(ctx, 0)
-	if err != nil {
-		return err
-	}
-	switch p.CheckWithConfirm("click", state.URL, confirmed) {
-	case policy.Deny:
-		return page.ErrActionDenied
-	case policy.ConfirmRequired:
-		return page.ErrActionRequiresConfirmation
-	}
-	return nil
+	return svc.WithPolicy(p).WithConfirmed(confirmed).ResolveClickTarget(ctx, target)
 }
 
 func newDownloadCommand() *cobra.Command {
@@ -196,11 +181,8 @@ func newDownloadCommand() *cobra.Command {
 				return writeError(cmd, "page_connect_failed", err.Error(), nil)
 			}
 			defer driver.Close(context.Background())
-			if err := authorizeArtifactClick(ctx, driver, confirmed); err != nil {
-				return writePageActionError(cmd, record, selector, ref, err)
-			}
 			svc := page.NewServiceWithRefs(driver, snapshot.NewStore(state.SnapshotsDir())).WithContext(target.ID, record.FrameID)
-			resolved, err := svc.ResolveTarget(ctx, page.ActionTarget{SID: sid, Selector: selector, Ref: ref})
+			resolved, err := resolveDownloadTarget(ctx, svc, page.ActionTarget{SID: sid, Selector: selector, Ref: ref}, confirmed)
 			if err != nil {
 				return writePageActionError(cmd, record, selector, ref, err)
 			}

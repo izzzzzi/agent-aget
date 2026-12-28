@@ -290,11 +290,17 @@ func (s *Service) Click(ctx context.Context, selector string) error {
 	return s.driver.Click(ctx, selector)
 }
 
-func (s *Service) ClickTarget(ctx context.Context, target ActionTarget) error {
+// ResolveClickTarget checks the click policy before resolving the selector.
+// The caller performs the click so downloads can attach their listeners first.
+func (s *Service) ResolveClickTarget(ctx context.Context, target ActionTarget) (string, error) {
 	if err := s.checkPolicy(ctx, "click", ""); err != nil {
-		return err
+		return "", err
 	}
-	selector, err := s.ResolveTarget(ctx, target)
+	return s.ResolveTarget(ctx, target)
+}
+
+func (s *Service) ClickTarget(ctx context.Context, target ActionTarget) error {
+	selector, err := s.ResolveClickTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -302,10 +308,7 @@ func (s *Service) ClickTarget(ctx context.Context, target ActionTarget) error {
 }
 
 func (s *Service) ClickForceTarget(ctx context.Context, target ActionTarget) error {
-	if err := s.checkPolicy(ctx, "click", ""); err != nil {
-		return err
-	}
-	selector, err := s.ResolveTarget(ctx, target)
+	selector, err := s.ResolveClickTarget(ctx, target)
 	if err != nil {
 		return err
 	}
