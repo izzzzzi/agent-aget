@@ -382,6 +382,9 @@ func newNetworkCurlCommand() *cobra.Command {
 			}
 
 			if !includeSensitive {
+				// curl only emits the request. Drop the unused response before redaction.
+				req.ResponseHeaders = nil
+				req.ResponseBody = ""
 				req = network.Redacted(req)
 			}
 			curl := network.Curl(req)
