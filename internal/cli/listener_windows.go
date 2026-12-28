@@ -11,6 +11,12 @@ import (
 
 func detachListener(cmd *exec.Cmd) {}
 
+func removeConsoleListener(base, sid string, pid int) {
+	_ = removeListenerOwned(base, sid, pid)
+}
+
+func isZombie(int) bool { return false }
+
 func processExists(pid int) bool {
 	if pid <= 0 || uint64(pid) > uint64(^uint32(0)) {
 		return false

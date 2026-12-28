@@ -264,6 +264,10 @@ func (s *Store) Delete(name string) error {
 // lock serializes metadata transactions across Store instances and processes.
 // The lock file is separate from the metadata replaced by atomic rename.
 func (s *Store) lock() (func(), error) {
+	return s.lockWith(lockFile)
+}
+
+func (s *Store) lockWith(acquire func(*os.File) error) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
 		return nil, err
 	}
@@ -271,7 +275,7 @@ func (s *Store) lock() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := lockFile(file); err != nil {
+	if err := acquire(file); err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("lock profiles: %w", err)
 	}
